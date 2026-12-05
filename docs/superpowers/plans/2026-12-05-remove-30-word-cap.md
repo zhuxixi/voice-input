@@ -51,13 +51,13 @@ class TestEstimateTokens(unittest.TestCase):
                            terms.estimate_tokens("ok"))
 
     def test_never_underestimates_real_counts(self):
-        # 冻结 fixture：文本 -> 真实 whisper tokenizer 计数（2026-12-05 实测）
+        # 冻结 fixture：文本 -> 真实 whisper tokenizer 计数（2026-12-05 实测，small-int8-ov 的 tokenizer.json）
         FIXTURE = [
             ("这个中端很慢,命令组色了", 17),
-            ("我现在需要给DTH加一个新的快捷键", 20),
-            ("你临时做一个zima的pi-job看一下去跑一个结论出来", 27),
-            ("帮我看一下这个模型的providor", 13),
-            ("下一步要怎么做?你看一下我使用GitHub e-shot driver的工作流", 28),
+            ("我现在需要给DTH加一个新的快捷键", 18),
+            ("你临时做一个zima的pi-job看一下去跑一个结论出来", 23),
+            ("帮我看一下这个模型的providor", 15),
+            ("下一步要怎么做?你看一下我使用GitHub e-shot driver的工作流", 25),
         ]
         for text, actual in FIXTURE:
             est = terms.estimate_tokens(text)
@@ -72,7 +72,7 @@ Expected: FAIL with `module 'terms' has no attribute 'estimate_tokens'`
 
 - [ ] **Step 3: 实现**
 
-在 `terms.py` 常量区（`MAX_PROMPT_TOKENS` 附近，删除 `FALLBACK_TERM_CAP` 后）加：
+在 `terms.py` 常量区（`MAX_PROMPT_TOKENS` 附近）加。**本任务只新增，不删除任何既有常量**——`FALLBACK_TERM_CAP` 的删除属于 Task 4（预检裁定 R1）。
 
 ```python
 EST_BASE = 1                 # 每次计数的基础开销
