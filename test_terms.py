@@ -468,5 +468,35 @@ class TestPromptEcho(unittest.TestCase):
         self.assertFalse(terms.looks_like_prompt_echo("随便说点什么", self.TERMS))
 
 
+class TestTokenizerCandidates(unittest.TestCase):
+    def _mk(self, root, rel):
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").close()
+        return os.path.abspath(p)
+
+    def test_configured_base_first_then_sorted_hub(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub = os.path.join(d, "hub")
+            configured = os.path.join(hub, "models--Systran--faster-whisper-small", "snapshots")
+            mine = self._mk(configured, "aaa/tokenizer.json")
+            other_b = self._mk(hub, "models--OpenVINO--whisper-small/snapshots/zzz/tokenizer.json")
+            other_a = self._mk(hub, "models--Systran--faster-whisper-large-v3/snapshots/yyy/tokenizer.json")
+            got = terms.tokenizer_candidates([configured], hub)
+            self.assertEqual(got[0], mine)                 # 配置模型优先
+            self.assertEqual(got[1:], sorted([other_a, other_b]))  # 其余按 sorted
+
+    def test_dedup_keeps_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            hub = os.path.join(d, "hub")
+            configured = os.path.join(hub, "models--Systran--faster-whisper-small", "snapshots")
+            mine = self._mk(configured, "aaa/tokenizer.json")
+            got = terms.tokenizer_candidates([configured, configured], hub)
+            self.assertEqual(got, [mine])
+
+    def test_missing_dirs_return_empty(self):
+        self.assertEqual(terms.tokenizer_candidates(["/nope"], "/nope-too"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

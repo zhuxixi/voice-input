@@ -38,6 +38,35 @@ def estimate_tokens(text: str) -> int:
     return int(math.ceil(total))
 
 
+def tokenizer_candidates(bases: list, hub_root: str) -> list[str]:
+    """tokenizer.json 候选路径: 配置模型目录优先, 其余任意已装 Whisper 快照兜底。
+
+    所有 Whisper 快照共享同一 50258 BPE 词表(实测 vocab hash 一致),因此拿别的
+    快照计数等价。顺序按 sorted() 钉死,不依赖文件系统枚举(#50 D2)。
+    #33 D2 的「不发明基目录」: hub_root 由调用方从 engine.snapshots_base 推出。
+    """
+    seen = set()
+    out = []
+
+    def _add(path):
+        real = os.path.abspath(path)
+        if real in seen:
+            return
+        seen.add(real)
+        out.append(real)
+
+    for base in bases or []:
+        if not base:
+            continue
+        for path in sorted(glob.glob(os.path.join(base, "*", "tokenizer.json"))):
+            _add(path)
+    if hub_root:
+        pattern = os.path.join(hub_root, "models--*hisper*", "snapshots", "*", "tokenizer.json")
+        for path in sorted(glob.glob(pattern)):
+            _add(path)
+    return out
+
+
 def load_terms(path: str = DEFAULT_TERMS_PATH) -> dict:
     """读 terms.json。任何异常/结构问题 -> 返回空配置,不抛(降级,不阻断转写)。
 
