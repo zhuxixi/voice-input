@@ -5,8 +5,8 @@ Capacity is the token budget (terms.MAX_PROMPT_TOKENS), not a word count:
 this script reports what terms.fill_terms() would actually feed to Whisper,
 so the script and the runtime can never disagree about the limit (#50 D4).
 
-Commands: add, list, remove. Standard library only; hot-loaded by the
-transcribe worker on every recording, so changes take effect immediately.
+Commands: add, list, remove. Standard library only; `terms.json` is re-read on
+every recording, so edits take effect immediately.
 """
 
 import argparse

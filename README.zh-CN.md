@@ -256,7 +256,7 @@ transcribe_once.py 自动吃到词表。常驻转写 worker（#25）让模型跨
 }
 ```
 
-- **`terms`**：词表列表，拼入 Whisper `initial_prompt`，引导识别你的专有名词（项目名、术语等）。容量按 token 预算（#33）：上限 `MAX_PROMPT_TOKENS = 200`，用随包 tokenizer 实测计数（中文词约可容纳 45–50 个；找不到 tokenizer 时回退旧的 30 条上限）
+- **`terms`**：词表列表，拼入 Whisper `initial_prompt`，引导识别你的专有名词（项目名、术语等）。容量按 token 预算（#33/#50）：`MAX_PROMPT_TOKENS = 200`，用 Whisper tokenizer 实测计数（中文词约可容纳 45–50 个）。**没有词数上限**：探测任意已安装 Whisper 快照的 `tokenizer.json`；都不可用时按保守估算装填并在 stderr 提示一次。
 - **`hotwords`**：`null`、列表或空格分隔字符串，透传给 faster-whisper 的 `hotwords` 参数
 - **`corrections`**：转写后的确定性纠错表（#33），热词治不了的稳定误识别由它兜底（误识别的 `sql` 纠正为 `skill`、`批诏` 纠正为 `pjob`）。只含 `[A-Za-z0-9_-]` 的键按整词、大小写不敏感匹配；其余键按字面量子串匹配。单趟替换、长键优先、不链式；值为空串即删除。所有引擎生效，在上屏/归档前应用
 - **健壮性**：文件缺失、格式损坏或非 UTF-8 都不会中断转写——自动降级为无热词转写并打印告警
@@ -374,7 +374,7 @@ worker 挂死会在 `VOICE_INPUT_TRANSCRIBE_TIMEOUT` 被杀并在下一次听写
 ## 测试
 
 ```bash
-python3 -m unittest test_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard -v
+python3 -m unittest test_terms test_manage_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard -v
 venv/bin/python3 -m unittest test_engine -v   # 引擎/CUDA 契约（需要进程内有 numpy）
 venv/bin/python3 -m unittest test_vad_trim -v   # VAD 用例（TestSpeechSpans / TestEndToEnd）
 ```

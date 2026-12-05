@@ -236,7 +236,10 @@ def fill_terms(terms, token_count=_token_count):
 
     容量只有一个终止条件: token 预算。counter 不可用(callable 缺失或返回 None)
     时用 estimate_tokens 继续装填,并把 estimated 置 True(#50 D1)。
-    首词即便超预算也保留(沿用 #33 行为)。永不抛:降级不得阻断转写。
+    首词即便超预算也保留(沿用 #33 行为),但仍打印截断提示(降级必须可见)。
+    estimated 只反映最终 final 计数那次调用: 混用计数函数时可能装填阶段已在估算、
+    最终却报 estimated=False(真实 _token_count 的 counter 缓存全有或全无,不会触发)。
+    永不抛:降级不得阻断转写。
     """
     if not isinstance(terms, list) or not terms:
         return [], None, False
@@ -253,11 +256,11 @@ def fill_terms(terms, token_count=_token_count):
         if n is None:
             n = estimate_tokens(prompt)
             _warn_estimate_once()
-        if n <= MAX_PROMPT_TOKENS or not kept:
-            kept.append(str(term))
-            continue
-        budget_hit = True
-        break
+        if n > MAX_PROMPT_TOKENS:
+            budget_hit = True
+            if kept:
+                break
+        kept.append(str(term))
     final = _INTRO + "、".join(kept) + "。"
     tokens, estimated = None, False
     if callable(token_count):

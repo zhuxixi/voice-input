@@ -12,7 +12,9 @@ import manage_terms as mt
 class TestReport(unittest.TestCase):
     def _run(self, words, kept, tokens, estimated):
         cfg = {"terms": words, "hotwords": None, "corrections": {}}
-        with mock.patch.object(mt, "fill_terms", return_value=(kept, tokens, estimated)):
+        probe = {"ok": True, "reason": "", "path": None, "engine": "", "model": ""}
+        with mock.patch.object(mt, "fill_terms", return_value=(kept, tokens, estimated)), \
+                mock.patch.object(mt, "probe_status", return_value=probe):
             with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
                 mt.report(cfg)
         return out.getvalue()
@@ -37,6 +39,11 @@ class TestReport(unittest.TestCase):
         words = [f"w{i}" for i in range(40)]
         text = self._run(words, words[:27], 198, True)
         self.assertIn("#28", text)
+
+    def test_empty_term_list_reports_empty_budget(self):
+        text = self._run([], [], None, False)
+        self.assertIn("terms: 0 words", text)
+        self.assertIn("budget: (empty term list)", text)
 
 
 class TestAddRemove(unittest.TestCase):

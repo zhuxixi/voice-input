@@ -79,6 +79,12 @@ class TestFillTerms(unittest.TestCase):
         kept, _, _ = terms.fill_terms(["超长词"], token_count=lambda s: 9999)
         self.assertEqual(kept, ["超长词"])
 
+    def test_single_over_budget_term_still_warns(self):
+        with _mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            kept, tokens, _ = terms.fill_terms(["超长词"], token_count=lambda s: 9999)
+        self.assertEqual(kept, ["超长词"])
+        self.assertIn("token budget", err.getvalue())
+
     def test_none_counter_uses_estimate(self):
         many = [f"词汇{i:02d}" for i in range(40)]
         # warned-once 是进程级状态;先前测试可能已翻转它,故重置后再断言提示
@@ -610,6 +616,23 @@ class TestTokenizerCandidates(unittest.TestCase):
 
     def test_missing_dirs_return_empty(self):
         self.assertEqual(terms.tokenizer_candidates(["/nope"], "/nope-too"), [])
+
+
+class TestDocsAndConstants(unittest.TestCase):
+    REPO = os.path.dirname(os.path.abspath(__file__))
+
+    def _read(self, name):
+        with open(os.path.join(self.REPO, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_no_legacy_cap_constant(self):
+        for name in ("terms.py", "README.md", "README.zh-CN.md"):
+            self.assertNotIn("FALLBACK_TERM_CAP", self._read(name), msg=name)
+            self.assertNotIn("terms[:30]", self._read(name), msg=name)
+
+    def test_readme_testing_command_lists_manage_terms(self):
+        for name in ("README.md", "README.zh-CN.md"):
+            self.assertIn("test_manage_terms", self._read(name), msg=name)
 
 
 if __name__ == "__main__":
