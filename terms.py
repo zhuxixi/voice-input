@@ -134,40 +134,86 @@ def apply_corrections(text, corrections):
     return apply_corrections_counted(text, corrections)[0]
 
 
-_TOKENIZER_STATE = {"probed": False, "counter": None, "warned": False}
+_TOKENIZER_STATE = {"probed": False, "counter": None, "warned": False,
+                    "reason": "", "path": None, "engine": "", "model": ""}
+
+
+def _fail_probe(reason):
+    """记录降级原因并返回 None(不抛)。探测失败同样计入已探测状态(含失败缓存)。"""
+    _TOKENIZER_STATE.update({"reason": reason, "probed": True, "counter": None})
+    return None
 
 
 def _probe_counter():
-    """按引擎拼路径找 whisper tokenizer.json,返回计数函数或 None。spec D2。
+    """按候选顺序尝试加载 whisper tokenizer.json,成功返回计数函数。
 
-    模型名解析与 _model_label 同构(env 覆盖 > 引擎默认);npu 走 ov_snapshots_base,
-    cuda/cpu/auto 走 Systran ct2 快照目录。进程内结果(含失败)由 _token_count 缓存。
+    候选 = 配置模型快照优先 + 任意已装 Whisper 快照兜底(#50 D2)。加载失败跳到
+    下一个候选;全部失败返回 None 并把原因写进 _TOKENIZER_STATE,由 probe_status
+    对外暴露(#50 D3)。任何异常都不外抛:降级不得阻断转写。
     """
     try:
         import engine
-    except Exception:
-        return None
+    except Exception as e:
+        return _fail_probe(f"engine import failed: {e}")
     try:
         name = engine.engine_name(dict(os.environ))
         model = os.environ.get(engine.ENV_MODEL) or engine.default_model(name)
-        base = engine.ov_snapshots_base(model) if name == "npu" else engine.snapshots_base(model)
-        candidates = sorted(glob.glob(os.path.join(base, "*", "tokenizer.json")))
+        base, hub_root = None, None
+        try:
+            base = (engine.ov_snapshots_base(model) if name == "npu"
+                    else engine.snapshots_base(model))
+            hub_root = os.path.dirname(os.path.dirname(base))
+        except Exception:
+            base, hub_root = None, None
+        candidates = tokenizer_candidates([base] if base else [], hub_root)
         if not candidates:
-            return None
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(candidates[0])  # 首个快照目录,与 resolve_model_path 取向一致
-        return lambda text: len(tok.encode(" " + text.strip()).ids)
-    except Exception:
-        return None
+            return _fail_probe(f"no tokenizer.json under {hub_root}")
+        try:
+            from tokenizers import Tokenizer
+        except Exception as e:
+            return _fail_probe(f"tokenizers unavailable: {e}")
+        last_error = None
+        for path in candidates:
+            try:
+                tok = Tokenizer.from_file(path)
+            except Exception as e:
+                last_error = e
+                continue
+            counter = lambda text: len(tok.encode(" " + text.strip()).ids)
+            _TOKENIZER_STATE.update({"reason": "", "path": path, "engine": name,
+                                     "model": model, "counter": counter,
+                                     "probed": True})
+            return counter
+        return _fail_probe(f"all candidates failed to load: {last_error}")
+    except Exception as e:
+        return _fail_probe(f"probe crashed: {e}")
 
 
 def _token_count(text):
     """首次调用探测 tokenizer 并缓存结果(含失败,常驻 worker 不重探 IO)。spec D2。"""
     if not _TOKENIZER_STATE["probed"]:
         _TOKENIZER_STATE["probed"] = True
-        _TOKENIZER_STATE["counter"] = _probe_counter()
+        if _TOKENIZER_STATE["counter"] is None:
+            _probe_counter()          # 探测自己写 probed/counter/reason
     counter = _TOKENIZER_STATE["counter"]
     return counter(text) if counter else None
+
+
+def probe_status() -> dict:
+    """tokenizer 探测状态快照。未探测时先触发一次探测(与首次计数同语义)。
+
+    供 manage_terms 与测试读取;不改转写主路径。ok=False 时 reason 必非空。
+    """
+    if not _TOKENIZER_STATE["probed"]:
+        _token_count("")
+    ok = _TOKENIZER_STATE["counter"] is not None
+    return {
+        "ok": ok,
+        "reason": "" if ok else (_TOKENIZER_STATE.get("reason") or "tokenizer unavailable"),
+        "path": _TOKENIZER_STATE.get("path"),
+        "engine": _TOKENIZER_STATE.get("engine", ""),
+        "model": _TOKENIZER_STATE.get("model", ""),
+    }
 
 
 def build_prompt(terms: list, token_count=_token_count) -> "str | None":

@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 import unittest.mock as _mock
@@ -277,7 +278,8 @@ class TestLoadTermsCorrections(unittest.TestCase):
 
 
 def _fresh_state():
-    return {"probed": False, "counter": None, "warned": False}
+    return {"probed": False, "counter": None, "warned": False,
+            "reason": "", "path": None, "engine": "", "model": ""}
 
 
 def _probe_available():
@@ -379,36 +381,37 @@ class TestReviewHardening(unittest.TestCase):
         fake_engine.ov_snapshots_base = lambda m: f"/fake/ov/{m}"
         fake_engine.snapshots_base = lambda m: f"/fake/ct2/{m}"
         fake_tokenizers = types.ModuleType("tokenizers")
+        loaded = []
         class _Tok:
             @staticmethod
             def from_file(path):
+                loaded.append(path)
                 return types.SimpleNamespace(
                     encode=lambda t: types.SimpleNamespace(ids=[0] * 5))
         fake_tokenizers.Tokenizer = _Tok
-        seen = {}
-        def fake_glob(pat):
-            seen["pat"] = pat
-            return [pat.replace("*", "rev1")]
-        with _mock.patch.dict(_sys.modules, {"engine": fake_engine,
-                                             "tokenizers": fake_tokenizers}), \
-             _mock.patch.object(terms.glob, "glob", fake_glob), \
-             _mock.patch.dict(os.environ, {"VOICE_INPUT_ENGINE": "cuda"}, clear=False):
-            counter = terms._probe_counter()
-        self.assertIn("/fake/ct2/large-v3", seen["pat"])
+        candidate_calls = []
+        def fake_candidates(bases, hub_root):
+            candidate_calls.append((bases, hub_root))
+            return [os.path.join(bases[0], "rev1", "tokenizer.json")] if bases and bases[0] else []
+        mods = {"engine": fake_engine, "tokenizers": fake_tokenizers}
+        def probe(env):
+            with _mock.patch.dict(_sys.modules, mods), \
+                 _mock.patch.object(terms, "tokenizer_candidates", fake_candidates), \
+                 _mock.patch.object(terms, "_TOKENIZER_STATE", _fresh_state()), \
+                 _mock.patch.dict(os.environ, env, clear=False):
+                return terms._probe_counter()
+        counter = probe({"VOICE_INPUT_ENGINE": "cuda"})
         self.assertIsNotNone(counter)
-        with _mock.patch.dict(_sys.modules, {"engine": fake_engine,
-                                             "tokenizers": fake_tokenizers}), \
-             _mock.patch.object(terms.glob, "glob", fake_glob), \
-             _mock.patch.dict(os.environ, {"VOICE_INPUT_ENGINE": "cuda",
-                                           "VOICE_INPUT_MODEL": "small"}, clear=False):
-            terms._probe_counter()
-        self.assertIn("/fake/ct2/small", seen["pat"])
-        with _mock.patch.dict(_sys.modules, {"engine": fake_engine,
-                                             "tokenizers": fake_tokenizers}), \
-             _mock.patch.object(terms.glob, "glob", fake_glob), \
-             _mock.patch.dict(os.environ, {"VOICE_INPUT_ENGINE": "npu"}, clear=False):
-            terms._probe_counter()
-        self.assertIn("/fake/ov/small-int8-ov", seen["pat"])
+        self.assertEqual(counter("x"), 5)          # 返回可用的 counter
+        # from_file 被调用一次,且打在首个候选上
+        self.assertEqual(loaded, ["/fake/ct2/large-v3/rev1/tokenizer.json"])
+        # 候选经 tokenizer_candidates 获得:配置模型 base 优先;
+        # hub_root = dirnamex2(base)(真实 base 是 .../models--X/snapshots,上两级即 hub 根)
+        self.assertEqual(candidate_calls[0], (["/fake/ct2/large-v3"], "/fake"))
+        probe({"VOICE_INPUT_ENGINE": "cuda", "VOICE_INPUT_MODEL": "small"})
+        self.assertEqual(candidate_calls[1][0], ["/fake/ct2/small"])
+        probe({"VOICE_INPUT_ENGINE": "npu"})
+        self.assertEqual(candidate_calls[2][0], ["/fake/ov/small-int8-ov"])
 
 
 class TestPromptEcho(unittest.TestCase):
@@ -466,6 +469,73 @@ class TestPromptEcho(unittest.TestCase):
         self.assertFalse(terms.looks_like_prompt_echo("", self.TERMS))
         self.assertFalse(terms.looks_like_prompt_echo("Zima Zima Zima Zima", []))
         self.assertFalse(terms.looks_like_prompt_echo("随便说点什么", self.TERMS))
+
+
+class TestProbeFailover(unittest.TestCase):
+    def _install(self, from_file):
+        import types
+        fake_engine = types.ModuleType("engine")
+        fake_engine.ENV_MODEL = "VOICE_INPUT_MODEL"
+        fake_engine.engine_name = lambda env: "npu"
+        fake_engine.default_model = lambda name: "small-int8-ov"
+        fake_engine.ov_snapshots_base = lambda m: f"/fake/ov/{m}"
+        fake_engine.snapshots_base = lambda m: f"/fake/ct2/{m}"
+        fake_tok = types.ModuleType("tokenizers")
+        fake_tok.Tokenizer = type("Tokenizer", (), {"from_file": staticmethod(from_file)})
+        return _mock.patch.dict(sys.modules, {"engine": fake_engine, "tokenizers": fake_tok})
+
+    def test_first_candidate_failure_falls_to_second(self):
+        seen = []
+
+        class Tok:
+            def encode(self, text):
+                return type("R", (), {"ids": [1, 2, 3]})()
+
+        def from_file(path):
+            seen.append(path)
+            if len(seen) == 1:
+                raise ValueError("corrupt")
+            return Tok()
+
+        with self._install(from_file):
+            with _mock.patch.object(terms, "tokenizer_candidates",
+                                    return_value=["/a/tokenizer.json", "/b/tokenizer.json"]):
+                with _mock.patch.object(terms, "_TOKENIZER_STATE", _fresh_state()):
+                    counter = terms._probe_counter()
+                    self.assertIsNotNone(counter)
+                    self.assertEqual(counter("x"), 3)
+                    self.assertEqual(terms.probe_status()["ok"], True)
+        self.assertEqual(len(seen), 2)
+
+    def test_all_candidates_fail_returns_none_with_reason(self):
+        def from_file(path):
+            raise ValueError("corrupt")
+
+        with self._install(from_file):
+            with _mock.patch.object(terms, "tokenizer_candidates",
+                                    return_value=["/a/tokenizer.json"]):
+                with _mock.patch.object(terms, "_TOKENIZER_STATE", _fresh_state()):
+                    self.assertIsNone(terms._probe_counter())
+                    st = terms.probe_status()
+        self.assertFalse(st["ok"])
+        self.assertIn("corrupt", st["reason"])
+
+    def test_no_candidates_records_hub_reason(self):
+        with self._install(lambda p: None):
+            with _mock.patch.object(terms, "tokenizer_candidates", return_value=[]):
+                with _mock.patch.object(terms, "_TOKENIZER_STATE", _fresh_state()):
+                    terms._probe_counter()
+                    st = terms.probe_status()
+        self.assertFalse(st["ok"])
+        self.assertIn("tokenizer.json", st["reason"])
+
+    def test_probe_status_triggers_probe_when_unprobed(self):
+        state = _fresh_state()
+        state["counter"] = lambda t: 1     # 预置可用 counter,probed=False
+        with _mock.patch.object(terms, "_TOKENIZER_STATE", state):
+            st = terms.probe_status()
+        self.assertTrue(st["ok"])
+        self.assertTrue(state["probed"])
 
 
 class TestTokenizerCandidates(unittest.TestCase):
