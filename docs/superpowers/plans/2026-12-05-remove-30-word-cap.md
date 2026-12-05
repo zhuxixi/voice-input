@@ -305,8 +305,9 @@ _TOKENIZER_STATE = {"probed": False, "counter": None, "warned": False,
 
 ```python
 def _fail_probe(reason):
-    """记录降级原因并返回 None(不抛)。"""
-    _TOKENIZER_STATE["reason"] = reason
+    """记录降级原因并返回 None(不抛)。`probed` 单调置位，结果字段归零。"""
+    _TOKENIZER_STATE.update({"reason": reason, "probed": True, "counter": None,
+                             "path": None, "engine": "", "model": ""})
     return None
 
 
@@ -345,8 +346,11 @@ def _probe_counter():
             except Exception as e:
                 last_error = e
                 continue
-            _TOKENIZER_STATE.update({"path": path, "engine": name, "model": model})
-            return lambda text: len(tok.encode(" " + text.strip()).ids)
+            tok_counter = lambda text: len(tok.encode(" " + text.strip()).ids)
+            _TOKENIZER_STATE.update({"reason": "", "path": path, "engine": name,
+                                     "model": model, "counter": tok_counter,
+                                     "probed": True})
+            return tok_counter
         return _fail_probe(f"all candidates failed to load: {last_error}")
     except Exception as e:
         return _fail_probe(f"probe crashed: {e}")
@@ -370,6 +374,19 @@ def probe_status() -> dict:
         "engine": _TOKENIZER_STATE.get("engine", ""),
         "model": _TOKENIZER_STATE.get("model", ""),
     }
+```
+
+并把既有 `_token_count` 改为（R3/R3a 裁定：`probed` 进入探测前置位，`_token_count` 不写结果字段）：
+
+```python
+def _token_count(text):
+    """首次调用探测 tokenizer 并缓存结果(含失败,常驻 worker 不重探 IO)。spec D2。"""
+    if not _TOKENIZER_STATE["probed"]:
+        _TOKENIZER_STATE["probed"] = True
+        if _TOKENIZER_STATE["counter"] is None:
+            _probe_counter()          # 探测自己写 counter/reason/path/engine/model
+    counter = _TOKENIZER_STATE["counter"]
+    return counter(text) if counter else None
 ```
 
 并把既有用例 `test_probe_path_resolution`（现 `test_terms.py:350` 附近）改为断言新行为：`_probe_counter` 通过 `tokenizer_candidates` 取候选、`from_file` 被调用一次、返回可用的 counter（不再断言旧的按模型 glob 单路径）。
