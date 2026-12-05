@@ -8,6 +8,7 @@
 
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -16,7 +17,25 @@ DEFAULT_TERMS_PATH = os.path.expanduser("~/.config/voice-input/terms.json")
 
 MAX_PROMPT_TOKENS = 200   # Whisper initial_prompt 硬限 224 - 24 安全余量(引导语/分隔符波动)
 FALLBACK_TERM_CAP = 30    # 无 tokenizer 可用时的旧行为(terms[:30])
+EST_BASE = 1                 # 每次计数的基础开销
+EST_CJK_PER_CHAR = 2.4       # 校准自 381 条真实听写文本(永不低估的最小档)
+EST_ASCII_PER_CHAR = 0.45
 _ASCII_WORD_KEY = re.compile(r"[A-Za-z0-9_-]+\Z")
+
+
+def estimate_tokens(text: str) -> int:
+    """保守 token 上界估算: 无 tokenizer 时的度量替代(不是精确计数)。
+
+    校准见 docs/superpowers/specs/2026-12-05-remove-30-word-cap-design.md D1:
+    2.4/0.45 在 381 条真实文本上 0 次低估,最小 估算/实际 = 1.12。因此按估算值
+    卡 200 预算 <=> 实际 <= 224 硬限,构造上不越界。非 str 输入转 str,不抛。
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    total = float(EST_BASE)
+    for ch in text:
+        total += EST_CJK_PER_CHAR if ord(ch) >= 128 else EST_ASCII_PER_CHAR
+    return int(math.ceil(total))
 
 
 def load_terms(path: str = DEFAULT_TERMS_PATH) -> dict:

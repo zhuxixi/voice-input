@@ -214,6 +214,29 @@ class TestTokenBudget(unittest.TestCase):
         self.assertIsNone(terms.build_prompt([], token_count=lambda s: 5))
 
 
+class TestEstimateTokens(unittest.TestCase):
+    def test_empty_string_is_base_cost(self):
+        self.assertEqual(terms.estimate_tokens(""), terms.EST_BASE)
+
+    def test_cjk_costs_more_than_ascii(self):
+        self.assertGreater(terms.estimate_tokens("终端"),
+                           terms.estimate_tokens("ok"))
+
+    def test_never_underestimates_real_counts(self):
+        # 冻结 fixture：文本 -> 真实 whisper tokenizer 计数（2026-12-05 实测，small-int8-ov 的 tokenizer.json）
+        FIXTURE = [
+            ("这个中端很慢,命令组色了", 17),
+            ("我现在需要给DTH加一个新的快捷键", 18),
+            ("你临时做一个zima的pi-job看一下去跑一个结论出来", 23),
+            ("帮我看一下这个模型的providor", 15),
+            ("下一步要怎么做?你看一下我使用GitHub e-shot driver的工作流", 25),
+        ]
+        for text, actual in FIXTURE:
+            est = terms.estimate_tokens(text)
+            self.assertGreaterEqual(est, actual, msg=text)
+            self.assertLessEqual(est / actual, 4.0, msg=text)
+
+
 class TestProbeCache(unittest.TestCase):
     """#33 A6:探测结果进程内缓存(含失败),二次调用不重探。"""
 
