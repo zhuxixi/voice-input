@@ -382,7 +382,7 @@ Use `arecord -l` only to troubleshoot raw devices, not to pick the capture devic
 | `voice_hold.py` / `contrib/voice-hold.service` | Wayland hold-to-talk daemon (evdev listener + GTK indicator) and its systemd user unit (#18) |
 | `test-mic.sh` | Microphone test |
 | `download-model.sh` / `download-model.py` | Model download (hf-mirror.com mirror + DoH DNS workaround for polluted DNS) |
-| `test_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` | Unit tests (stdlib `unittest`; 12 modules) |
+| `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` | Unit tests (stdlib `unittest`; 13 modules) |
 | `bench/` | NPU/CPU transcription benchmark + hold-latency benchmark and archived results (`npu-bench.py` #17, `hold-latency.py` #25) |
 | `docs/` | Design documents (mostly Chinese; the newer `superpowers/` plans are English) |
 

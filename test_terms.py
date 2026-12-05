@@ -76,8 +76,10 @@ class TestFillTerms(unittest.TestCase):
         self.assertLessEqual(tokens, terms.MAX_PROMPT_TOKENS)
 
     def test_first_term_kept_even_when_over_budget(self):
-        kept, _, _ = terms.fill_terms(["超长词"], token_count=lambda s: 9999)
+        with _mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            kept, _, _ = terms.fill_terms(["超长词"], token_count=lambda s: 9999)
         self.assertEqual(kept, ["超长词"])
+        self.assertIn("token budget", err.getvalue())
 
     def test_single_over_budget_term_still_warns(self):
         with _mock.patch("sys.stderr", new_callable=io.StringIO) as err:
