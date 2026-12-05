@@ -153,7 +153,7 @@ terms.json ──load_terms──> terms
 | A4 | counter 返回 None 时走估算 | 自动化（unit） | `fill_terms(many, token_count=None)` | 返回非空 kept；`estimated is True`；stderr 含 `no word cap`；kept 数量不受 30 约束（用 42 长词断言 > 30 或明确按估算截断） |
 | A5 | 快照候选顺序与去重 | 自动化（unit） | `test_terms.TestTokenizerCandidates`：tmp hub 含 3 份快照 | 配置模型目录优先，其余按 `sorted(glob 结果)` 顺序（不依赖文件系统枚举），无重复 |
 | A6 | `probe_status` 报告降级原因 | 自动化（unit） | 注入失败态 `_TOKENIZER_STATE` + fake 模块 | `ok=False` 且 `reason` 非空；未探测态调用会先触发探测 |
-| A7 | 常量与文案清理 | 自动化（static） | 命令原文见 §6.1（不在表格内写正则，避免 markdown 转义污染） | 无命中（含 `terms[:30]` 与三处 docstring/注释），且 `test_manage_terms` 在两份 README 各有 1 命中 |
+| A7 | 常量与文案清理 | 自动化（static） | 命令原文见 §6.1（不在表格内写正则，避免 markdown 转义污染） | 无命中（含 `terms[:30]` 与三处 docstring/注释），且 `test_manage_terms` 在两份 README 各 ≥1 命中（Testing 命令 + Project Layout 表） |
 | A8 | `manage_terms` 不再报 30 | 自动化（unit） | `test_manage_terms`：两组夹具（5 词、40 词）跑 `list` / `add` | 无 `beyond 30`、无 `/30` 上限字样；含 `words`、`kept K/N`、`exact` 或 `estimated` 标记 |
 | A9 | 真实 tokenizer 容量 | 自动化（integration，venv） | `VOICE_INPUT_ENGINE=npu venv/bin/python3 -m unittest test_terms.TestRealTokenizer` | 可装下的 fixture（30 词混合表）全部保留且 ≤ 200 token；超预算列表按前缀截断（kept 为原列表前缀、非空、≤ 200 token）并在 stderr 打出 token budget 行 |
 | A10 | 候选 failover | 自动化（unit） | fake `tokenizers.from_file` 对首候选抛异常 | 落到第二候选并返回可用 counter；全部抛异常时返回 None 且 reason 非空 |
@@ -174,7 +174,7 @@ python3 -m unittest test_terms
 # 由守卫测试断言三份内容文件，grep 负责 contrib/ 与跨文件粗扫。
 rg -n 'FALLBACK_TERM_CAP|terms\[:30\]|30 条上限|30-word cap|beyond 30' terms.py contrib/ README.md README.zh-CN.md
 rg -n 'MAX_TERMS' contrib/
-# A7 存在性：D5 要求的两份 README Testing 枚举是否已补新模块（各预期 1 命中）
+# A7 存在性：D5 要求的两份 README 是否已补新模块（Testing 枚举 + Project Layout 表，各 ≥1 命中）
 rg -n 'test_manage_terms' README.md README.zh-CN.md
 
 # A8

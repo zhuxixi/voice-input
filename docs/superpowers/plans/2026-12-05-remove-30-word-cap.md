@@ -861,11 +861,11 @@ Expected: FAIL（`FALLBACK_TERM_CAP` 仍在 README/docstring，`test_manage_term
 # 文件内容断言归守卫测试，粗粒度跨文件扫描归 grep（contrib/ + 文档 + terms.py）。
 rg -n 'FALLBACK_TERM_CAP|terms\[:30\]|30 条上限|30-word cap|beyond 30' terms.py contrib/ README.md README.zh-CN.md
 echo "exit=$?"   # 期望 1（无命中）
-rg -n 'test_manage_terms' README.md README.zh-CN.md   # 期望各 1 命中
+rg -n 'test_manage_terms' README.md README.zh-CN.md   # 期望各 ≥1 命中（Testing + Layout）
 python3 -m unittest test_terms -v
 ```
 
-Expected: 第一条 `exit=1`（`test_terms.py` 不纳入，其断言字面量由守卫测试自身真值保证）；第二条两份 README 各 1 命中；测试全绿。
+Expected: 第一条 `exit=1`（`test_terms.py` 不纳入，其断言字面量由守卫测试自身真值保证）；第二条两份 README 各 ≥1 命中；测试全绿。
 
 - [ ] **Step 5: 提交**
 
