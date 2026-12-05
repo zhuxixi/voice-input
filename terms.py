@@ -16,7 +16,6 @@ import sys
 DEFAULT_TERMS_PATH = os.path.expanduser("~/.config/voice-input/terms.json")
 
 MAX_PROMPT_TOKENS = 200   # Whisper initial_prompt 硬限 224 - 24 安全余量(引导语/分隔符波动)
-FALLBACK_TERM_CAP = 30    # 无 tokenizer 可用时的旧行为(terms[:30])
 EST_BASE = 1                 # 每次计数的基础开销
 EST_CJK_PER_CHAR = 2.4       # 校准自 381 条真实听写文本(永不低估的最小档)
 EST_ASCII_PER_CHAR = 0.45
@@ -139,8 +138,12 @@ _TOKENIZER_STATE = {"probed": False, "counter": None, "warned": False,
 
 
 def _fail_probe(reason):
-    """记录降级原因并返回 None(不抛)。探测失败同样计入已探测状态(含失败缓存)。"""
-    _TOKENIZER_STATE.update({"reason": reason, "probed": True, "counter": None})
+    """记录降级原因并返回 None(不抛)。探测失败同样计入已探测状态(含失败缓存)。
+
+    同时清空上次成功留下的 path/engine/model: 失败后不得残留陈旧的成功现场。
+    """
+    _TOKENIZER_STATE.update({"reason": reason, "probed": True, "counter": None,
+                             "path": None, "engine": "", "model": ""})
     return None
 
 
@@ -216,44 +219,71 @@ def probe_status() -> dict:
     }
 
 
-def build_prompt(terms: list, token_count=_token_count) -> "str | None":
-    """把 terms 嵌入一句自然中文,作为 Whisper initial_prompt(解码上文)。
+_INTRO = "以下是本次内容可能涉及的术语:"
 
-    空 terms 或非 list(string/int/dict) -> None(transcribe 不传 prompt,等价现状)。
-    非 list 时逐词 join 会抛 TypeError 或被逐字符 join 成乱码,故 isinstance 守卫。
-    词粒度贪心装填,整句(含引导语)<= MAX_PROMPT_TOKENS;至少保留一个词。
-    token_count 返回 None(无 tokenizer)时回退 terms[:30] = 旧行为逐字节一致。
-    措辞是实测调优点。
+
+def _warn_estimate_once():
+    """估算降级只提示一行(进程内一次)。"""
+    if not _TOKENIZER_STATE["warned"]:
+        _TOKENIZER_STATE["warned"] = True
+        reason = _TOKENIZER_STATE.get("reason") or "unknown"
+        print(f"[voice-input] terms: tokenizer unavailable (reason: {reason}); "
+              "using conservative estimate, no word cap", file=sys.stderr)
+
+
+def fill_terms(terms, token_count=_token_count):
+    """按 token 预算装填词表,返回 (kept, tokens, estimated)。
+
+    容量只有一个终止条件: token 预算。counter 不可用(callable 缺失或返回 None)
+    时用 estimate_tokens 继续装填,并把 estimated 置 True(#50 D1)。
+    首词即便超预算也保留(沿用 #33 行为)。永不抛:降级不得阻断转写。
     """
     if not isinstance(terms, list) or not terms:
-        return None
-    intro = "以下是本次内容可能涉及的术语:"
+        return [], None, False
     kept = []
+    budget_hit = False
     for term in terms:
-        prompt = intro + "、".join([*kept, str(term)]) + "。"
+        prompt = _INTRO + "、".join([*kept, str(term)]) + "。"
         n = None
-        if token_count is not None:
+        if callable(token_count):
             try:
                 n = token_count(prompt)
             except Exception:
                 n = None
         if n is None:
-            if not _TOKENIZER_STATE["warned"]:
-                _TOKENIZER_STATE["warned"] = True
-                print("[voice-input] terms: tokenizer unavailable, "
-                      f"falling back to {FALLBACK_TERM_CAP}-word cap", file=sys.stderr)
-            return intro + "、".join(str(t) for t in terms[:FALLBACK_TERM_CAP]) + "。"
+            n = estimate_tokens(prompt)
+            _warn_estimate_once()
         if n <= MAX_PROMPT_TOKENS or not kept:
             kept.append(str(term))
-            if n > MAX_PROMPT_TOKENS:  # 首词单独就超预算:保留它,停止
-                print(f"[voice-input] terms: kept {len(kept)}/{len(terms)} words "
-                      f"(token budget {MAX_PROMPT_TOKENS})", file=sys.stderr)
-                break
             continue
+        budget_hit = True
+        break
+    final = _INTRO + "、".join(kept) + "。"
+    tokens, estimated = None, False
+    if callable(token_count):
+        try:
+            tokens = token_count(final)
+        except Exception:
+            tokens = None
+    if tokens is None:
+        tokens, estimated = estimate_tokens(final), True
+        _warn_estimate_once()
+    if budget_hit:
         print(f"[voice-input] terms: kept {len(kept)}/{len(terms)} words "
               f"(token budget {MAX_PROMPT_TOKENS})", file=sys.stderr)
-        break
-    return intro + "、".join(kept) + "。"
+    return kept, tokens, estimated
+
+
+def build_prompt(terms, token_count=_token_count):
+    """把 terms 嵌入一句自然中文,作为 Whisper initial_prompt(解码上文)。
+
+    薄包装: 容量决策全在 fill_terms(#50 D4),这里只负责包装与 None 语义。
+    空/非 list -> None(transcribe 不传 prompt)。
+    """
+    kept, _tokens, _estimated = fill_terms(terms, token_count)
+    if not kept:
+        return None
+    return _INTRO + "、".join(kept) + "。"
 
 
 def build_transcribe_kwargs(cfg: dict) -> dict:

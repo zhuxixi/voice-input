@@ -55,12 +55,51 @@ class TestBuildPrompt(unittest.TestCase):
         self.assertIn("jfox", prompt)
         self.assertIn("术语", prompt)  # 中文包装句
 
-    def test_truncates_to_30_terms(self):
-        # 无 tokenizer 时回退 terms[:30](#33 A6:显式注入 None,不依赖运行环境)
-        many = [f"term{i}" for i in range(100)]
-        prompt = build_prompt(many, token_count=None)
-        self.assertIn("term29", prompt)
-        self.assertNotIn("term30", prompt)
+
+class TestFillTerms(unittest.TestCase):
+    def test_empty_terms(self):
+        self.assertEqual(terms.fill_terms([]), ([], None, False))
+        self.assertIsNone(terms.build_prompt([]))
+
+    def test_no_word_cap_with_generous_counter(self):
+        many = [f"term{i}" for i in range(42)]
+        kept, tokens, estimated = terms.fill_terms(many, token_count=lambda s: 10)
+        self.assertEqual(len(kept), 42)     # 无 30 上限
+        self.assertFalse(estimated)
+
+    def test_budget_truncates(self):
+        words = [f"w{i}" for i in range(30)]
+        # 每加一个词 +10 token,预算 200 -> 前 20 个可行
+        kept, tokens, _ = terms.fill_terms(
+            words, token_count=lambda s: s.count("、") * 10 + 10)
+        self.assertEqual(len(kept), 20)
+        self.assertLessEqual(tokens, terms.MAX_PROMPT_TOKENS)
+
+    def test_first_term_kept_even_when_over_budget(self):
+        kept, _, _ = terms.fill_terms(["超长词"], token_count=lambda s: 9999)
+        self.assertEqual(kept, ["超长词"])
+
+    def test_none_counter_uses_estimate(self):
+        many = [f"词汇{i:02d}" for i in range(40)]
+        # warned-once 是进程级状态;先前测试可能已翻转它,故重置后再断言提示
+        with _mock.patch.object(terms, "_TOKENIZER_STATE", _fresh_state()):
+            with _mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                kept, tokens, estimated = terms.fill_terms(many, token_count=None)
+        self.assertTrue(estimated)
+        self.assertIsNotNone(tokens)
+        self.assertGreater(len(kept), 0)
+        self.assertIn("no word cap", err.getvalue())
+
+    def test_estimate_warning_only_once(self):
+        with _mock.patch.object(terms, "_TOKENIZER_STATE", _fresh_state()):
+            with _mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                terms.fill_terms(["a"], token_count=None)
+                terms.fill_terms(["b"], token_count=None)
+        self.assertEqual(err.getvalue().count("no word cap"), 1)
+
+    def test_non_list_terms_degrades(self):
+        self.assertIsNone(terms.build_prompt("zima"))
+        self.assertEqual(terms.fill_terms("zima"), ([], None, False))
 
 
 class TestBuildTranscribeKwargs(unittest.TestCase):
@@ -204,12 +243,6 @@ class TestTokenBudget(unittest.TestCase):
     def test_min_one_term_even_if_over_budget(self):
         p = terms.build_prompt(["超长词"], token_count=lambda s: 9999)
         self.assertIn("超长词", p)
-
-    def test_none_counter_falls_back_to_30(self):
-        with _mock.patch("sys.stderr", new_callable=io.StringIO):
-            p = terms.build_prompt(self.WORDS, token_count=None)
-        legacy = "以下是本次内容可能涉及的术语:" + "、".join(self.WORDS[:30]) + "。"
-        self.assertEqual(p, legacy)
 
     def test_empty_terms_still_none(self):
         self.assertIsNone(terms.build_prompt([], token_count=lambda s: 5))
@@ -528,6 +561,17 @@ class TestProbeFailover(unittest.TestCase):
                     st = terms.probe_status()
         self.assertFalse(st["ok"])
         self.assertIn("tokenizer.json", st["reason"])
+
+    def test_fail_probe_clears_outcome_fields(self):
+        with _mock.patch.object(terms, "_TOKENIZER_STATE", dict(
+                terms._TOKENIZER_STATE, probed=False, counter=None, path="/x/tokenizer.json",
+                engine="npu", model="small-int8-ov")):
+            terms._fail_probe("boom")
+            st = terms.probe_status()
+        self.assertFalse(st["ok"])
+        self.assertIsNone(st["path"])
+        self.assertEqual(st["engine"], "")
+        self.assertEqual(st["model"], "")
 
     def test_probe_status_triggers_probe_when_unprobed(self):
         state = _fresh_state()
