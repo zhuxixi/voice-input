@@ -230,7 +230,10 @@ Expected: FAIL（`execv` 未被调用）
     if should_reexec(probe_ok, venv_py, os.environ.get(REEXEC_ENV) == "1"):
         os.environ[REEXEC_ENV] = "1"
         reexec_with_venv(venv_py, [venv_py, os.path.realpath(__file__), *sys.argv[1:]])
+        os.environ.pop(REEXEC_ENV, None)   # exec 失败才会到这里;清掉免得后续判定误以为已重执行
 ```
+
+> **Erratum（实现后）**：`except Exception` 分支还须打一行 stderr（`[manage_terms] tokenizer probe failed: <e>; treating as unavailable`），降级必须可见——见 Task 3 折入的 P1。
 
 - [ ] **Step 5: 跑全部测试确认通过**
 
@@ -315,7 +318,9 @@ class TestReportWording(unittest.TestCase):
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `python3 -m unittest test_manage_terms.TestReportWording -v`
-Expected: `test_a7_estimated_truncation_is_soft` FAIL（当前仍有 `is NOT fed`）、`test_a8b_…` FAIL（当前末尾提示无条件打）
+Expected: `test_a7_estimated_truncation_is_soft` FAIL（当前仍有 `is NOT fed`）、`test_a10_…` FAIL（当前 install 提示文案无 `see README Installation`）。
+
+> **Erratum（实现后）**：原文预期 `test_a8b` 也会红，前提「当前末尾提示无条件打」是错的——旧代码已把 install 提示门控在 `not estimated`，故 `test_a8b` 对改动前代码也通过，它是**特征守护**而非修复证明；修复证明由 `test_a7` + `test_a10` 承担。
 
 - [ ] **Step 3: 实现**
 

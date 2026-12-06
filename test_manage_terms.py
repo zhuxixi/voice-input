@@ -273,7 +273,7 @@ class TestReexecWithVenv(unittest.TestCase):
 
 
 class TestMainReexec(unittest.TestCase):
-    """A4/A4b/A5/A6/A10: main() 里的 reexec 接线。全部 mock 掉探测、load、cmd_*、execv,
+    """A4/A4b/A5/A6: main() 里的 reexec 接线（A10 在 TestReportWording）。全部 mock 掉探测、load、cmd_*、execv,
     既不真探测也不碰用户 terms.json;--path 指向 tmp。
 
     exec mock 在调用瞬间记录 REEXEC_ENV 快照: 真实 execv 成功即替换进程、不会返回,
