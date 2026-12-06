@@ -51,7 +51,8 @@ import signal
 import vad_trim
 from archive import archive_recording, ARCHIVE_ENABLED
 from media_pause import pause_playing, resume, PAUSE_MEDIA_ENABLED
-from terms import apply_corrections, load_terms, build_prompt, build_transcribe_kwargs
+from terms import apply_corrections_counted, load_terms, build_prompt, build_transcribe_kwargs
+from transcribe_guard import transcribe_guarded
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -242,7 +243,8 @@ def stop_recording():
         # load_terms/build_prompt/build_transcribe_kwargs 内部已降级,这里是双保险。
         try:
             cfg = load_terms()
-            prompt = build_prompt(cfg.get("terms", []))
+            terms_list = cfg.get("terms", [])
+            prompt = build_prompt(terms_list)
             extra_kw = build_transcribe_kwargs(cfg)
             corrections = cfg.get("corrections", {})
         except Exception as te:
@@ -250,20 +252,22 @@ def stop_recording():
             prompt = None
             extra_kw = {}
             corrections = {}
+            terms_list = []
         with vad_trim.trimmed_wav(wav) as src:
             if src is None:
                 print("[voice-input] vad: no speech, empty transcript",
                       file=sys.stderr)
                 raw_text = final_text = ""
             else:
-                segments, info = m.transcribe(
-                    src,
-                    language="zh",
-                    initial_prompt=prompt,
-                    **extra_kw,
-                )
-                raw_text = "".join(s.text for s in segments).strip()
-                final_text = apply_corrections(raw_text, corrections)
+                # #53 D7: same guard as transcribe_once.py / the resident worker —
+                # a prompt echo is retried without the prompt; terms_list is what
+                # the guard checks against.
+                raw_text, _mode = transcribe_guarded(
+                    m, src, prompt=prompt, extra_kw=extra_kw, terms=terms_list,
+                    log=lambda msg: print(msg, file=sys.stderr))
+                final_text, replaced = apply_corrections_counted(raw_text, corrections)
+                if replaced:
+                    print(f"[voice-input] corrections: {replaced} replaced", file=sys.stderr)
     except Exception as e:
         print(f"[voice-input] Error: {e}", file=sys.stderr)
         raw_text = final_text = ""

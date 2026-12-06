@@ -391,8 +391,19 @@ class TestCorrectionsWiring(unittest.TestCase):
         root = os.path.dirname(os.path.abspath(__file__))
         with open(os.path.join(root, "voice-ptt.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("apply_corrections(", src)
+        self.assertIn("apply_corrections_counted(", src)
         self.assertIn("archive_recording(wav, raw_text, final_text)", src)
+
+    def test_voice_ptt_uses_transcribe_guarded(self):  # #53 D7 / A3
+        root = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(root, "voice-ptt.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("from transcribe_guard import transcribe_guarded", src)
+        self.assertIn("transcribe_guarded(", src)
+        for kw in ("prompt=prompt", "extra_kw=extra_kw", "terms=terms_list", "log="):
+            self.assertIn(kw, src)
+        # the guard needs the term list itself, not just the built prompt
+        self.assertIn('terms_list = cfg.get("terms", [])', src)
 
 
 
