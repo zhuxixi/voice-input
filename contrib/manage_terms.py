@@ -7,6 +7,9 @@ so the script and the runtime can never disagree about the limit (#50 D4).
 
 Commands: add, list, remove. Standard library only; `terms.json` is re-read on
 every recording, so edits take effect immediately.
+
+When the tokenizer is unreachable, the script re-execs itself with the repo
+venv interpreter so capacity reporting can fall back to exact counts.
 """
 
 import argparse
@@ -24,6 +27,53 @@ from terms import (DEFAULT_TERMS_PATH, MAX_PROMPT_TOKENS, fill_terms,  # noqa: E
 
 class TermsFileError(RuntimeError):
     """terms.json exists but cannot be parsed; destructive commands must not proceed."""
+
+
+REEXEC_ENV = "VOICE_INPUT_MANAGE_TERMS_REEXEC"   # child sees it set and skips re-exec
+
+VENV_PY = os.path.join(REPO_DIR, "venv", "bin", "python3")   # re-exec target interpreter
+
+
+def _under_venv(venv_py: str = VENV_PY) -> bool:
+    """True when this process is running inside the venv that owns venv_py.
+
+    Compares sys.prefix (the venv root when inside a venv) rather than the
+    executable path: on a standard `python3 -m venv`, bin/python3 is a symlink
+    to the system interpreter, so realpath() collapses both to the same binary
+    and an executable-path comparison would wrongly report "under venv" from
+    the system interpreter.
+    """
+    venv_dir = os.path.dirname(os.path.dirname(venv_py))
+    return os.path.realpath(sys.prefix) == os.path.realpath(venv_dir)
+
+
+def should_reexec(probe_ok: bool, venv_py: str, already: bool) -> bool:
+    """Whether to rerun under the venv interpreter: probe failed, venv exists,
+    not already re-exec'd, and not already running under the venv interpreter.
+
+    Pure decision (os.path.isfile is the only IO). already=True means REEXEC_ENV
+    is set, which stops infinite recursion when the probe still fails inside the venv.
+    """
+    if probe_ok or already or not os.path.isfile(venv_py):
+        return False
+    # Already running inside this venv (e.g. venv lacks tokenizers): exec'ing
+    # into the same interpreter buys nothing and costs one probe.
+    return not _under_venv(venv_py)
+
+
+def reexec_with_venv(venv_py: str, argv: list) -> None:
+    """Replace the current process with argv under the venv interpreter.
+
+    Does not return on success; on OSError prints one stderr line and returns.
+    argv[0] must be venv_py itself (the interpreter placeholder) and argv[1] the
+    script path: os.execv hands argv to the new process as-is, and CPython skips
+    argv[0] and treats argv[1] as the script.
+    """
+    try:
+        os.execv(venv_py, argv)
+    except OSError as e:
+        print(f"[manage_terms] re-exec failed: {e}; continuing with estimate",
+              file=sys.stderr)
 
 
 def _default_cfg():
@@ -101,12 +151,21 @@ def report(cfg):
         if not st["ok"]:
             print(f"note: tokenizer unavailable ({st['reason']})")
     if len(kept) < len(words):
-        print(f"note: term #{len(kept) + 1} onward ({len(words) - len(kept)} word(s)) "
-              "is NOT fed to Whisper — delete low-value words to make room.")
-    if not estimated:
-        return
-    print("note: exact counts need the venv interpreter, e.g. "
-          "venv/bin/python3 contrib/manage_terms.py list")
+        n_drop = len(words) - len(kept)
+        if estimated:
+            print(f"note: by conservative estimate, term #{len(kept) + 1} onward "
+                  f"({n_drop} word(s)) MAY not fit")
+        else:
+            print(f"note: term #{len(kept) + 1} onward ({n_drop} word(s)) "
+                  "is NOT fed to Whisper — delete low-value words to make room.")
+    if estimated:
+        st = probe_status()
+        if _under_venv():
+            print(f"note: tokenizer unavailable under the venv interpreter ({st['reason']}); "
+                  "check venv packages / model snapshots")
+        else:
+            print("note: exact counts need the venv interpreter "
+                  "(see README Installation)")
 
 
 def cmd_add(cfg, words, path):
@@ -154,6 +213,17 @@ def main():
     r = sub.add_parser("remove", help="remove words")
     r.add_argument("words", nargs="+", help="words to remove")
     args = p.parse_args()
+    venv_py = VENV_PY
+    try:
+        probe_ok = probe_status()["ok"]
+    except Exception as e:
+        print(f"[manage_terms] tokenizer probe failed: {e}; treating as unavailable",
+              file=sys.stderr)
+        probe_ok = False          # terms.py contract says no raises; defence in depth (spec §7)
+    if should_reexec(probe_ok, venv_py, os.environ.get(REEXEC_ENV) == "1"):
+        os.environ[REEXEC_ENV] = "1"
+        reexec_with_venv(venv_py, [venv_py, os.path.realpath(__file__), *sys.argv[1:]])
+        os.environ.pop(REEXEC_ENV, None)      # only on exec failure; clear so later re-exec checks don't misfire
     if args.cmd in ("add", "remove"):
         try:
             cfg = load(args.path, strict=True)
