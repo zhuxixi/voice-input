@@ -225,6 +225,22 @@ class TestApplyCorrections(unittest.TestCase):
         self.assertEqual(out, "ok")
         self.assertIn("corrections", err.getvalue())
 
+    def test_compound_keys_literal_and_case_insensitive(self):  # #53 A1
+        # ASCII+space and ASCII+CJK keys are bare literals (no word boundary),
+        # matched case-insensitively, longest key first.
+        self.assertEqual(
+            terms.apply_corrections("走cloud code的流程", {"Cloud Code": "Claude Code"}),
+            "走Claude Code的流程")
+        self.assertEqual(
+            terms.apply_corrections("创建github艺术",
+                                    {"GitHub艺术": "GitHub issue", "github": "GitHub"}),
+            "创建GitHub issue")
+
+    def test_cjk_bare_key_has_no_boundary(self):  # #53 A1 guarantee boundary
+        # Bare CJK keys are literal substrings: 艺术家 -> issue家. Pinned on
+        # purpose so adding a boundary guard later is a conscious change.
+        self.assertEqual(terms.apply_corrections("艺术家", {"艺术": "issue"}), "issue家")
+
 
 class TestTokenBudget(unittest.TestCase):
     """#33 A5-A6:词粒度预算截断(fake counter,不依赖 tokenizer)。"""
@@ -375,8 +391,19 @@ class TestCorrectionsWiring(unittest.TestCase):
         root = os.path.dirname(os.path.abspath(__file__))
         with open(os.path.join(root, "voice-ptt.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("apply_corrections(", src)
+        self.assertIn("apply_corrections_counted(", src)
         self.assertIn("archive_recording(wav, raw_text, final_text)", src)
+
+    def test_voice_ptt_uses_transcribe_guarded(self):  # #53 D7 / A3
+        root = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(root, "voice-ptt.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("from transcribe_guard import transcribe_guarded", src)
+        self.assertIn("transcribe_guarded(", src)
+        for kw in ("prompt=prompt", "extra_kw=extra_kw", "terms=terms_list", "log="):
+            self.assertIn(kw, src)
+        # the guard needs the term list itself, not just the built prompt
+        self.assertIn('terms_list = cfg.get("terms", [])', src)
 
 
 
