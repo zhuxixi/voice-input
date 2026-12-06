@@ -22,20 +22,38 @@ from terms import (DEFAULT_TERMS_PATH, MAX_PROMPT_TOKENS, fill_terms,  # noqa: E
                    probe_status)
 
 
-def load(path):
-    """Read the config. Missing file / bad JSON / non-dict top level -> empty config."""
+class TermsFileError(RuntimeError):
+    """terms.json exists but cannot be parsed; destructive commands must not proceed."""
+
+
+def _default_cfg():
+    return {"terms": [], "hotwords": None, "corrections": {}}
+
+
+def load(path, *, strict=False):
+    """Read the config. Missing file -> empty config (first use creates it).
+
+    Bad JSON / non-dict top level is a degraded load: with strict=False (default,
+    for read-only callers) warn and return an empty config; with strict=True raise
+    TermsFileError naming the path and the reason, so add/remove can refuse to run
+    instead of overwriting a still-recoverable file with the default.
+    """
     try:
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
     except FileNotFoundError:
-        return {"terms": [], "hotwords": None, "corrections": {}}
+        return _default_cfg()
     except Exception as e:
+        if strict:
+            raise TermsFileError(f"{path}: load failed: {e}") from e
         print(f"[manage_terms] terms.json load failed: {e}", file=sys.stderr)
-        return {"terms": [], "hotwords": None, "corrections": {}}
+        return _default_cfg()
     if not isinstance(cfg, dict):
-        print(f"[manage_terms] terms.json top level is not a dict: {type(cfg).__name__}",
-              file=sys.stderr)
-        return {"terms": [], "hotwords": None, "corrections": {}}
+        reason = f"top level is not a dict: {type(cfg).__name__}"
+        if strict:
+            raise TermsFileError(f"{path}: {reason}")
+        print(f"[manage_terms] terms.json {reason}", file=sys.stderr)
+        return _default_cfg()
     cfg.setdefault("terms", [])
     cfg.setdefault("hotwords", None)
     cfg.setdefault("corrections", {})
@@ -45,6 +63,9 @@ def load(path):
 
 
 def save(path, cfg):
+    dirname = os.path.dirname(path)
+    if dirname:
+        os.makedirs(dirname, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
         f.write("\n")
@@ -84,7 +105,7 @@ def report(cfg):
 
 
 def cmd_add(cfg, words, path):
-    existing = {w.casefold() for w in cfg["terms"]}
+    existing = {str(w).casefold() for w in cfg["terms"]}
     added, dup = [], []
     for w in clean(words):
         if w.casefold() in existing:
@@ -108,11 +129,11 @@ def cmd_list(cfg):
 
 def cmd_remove(cfg, words, path):
     targets = {w.casefold() for w in clean(words)}
-    removed = [w for w in cfg["terms"] if w.casefold() in targets]
-    cfg["terms"] = [w for w in cfg["terms"] if w.casefold() not in targets]
+    removed = [w for w in cfg["terms"] if str(w).casefold() in targets]
+    cfg["terms"] = [w for w in cfg["terms"] if str(w).casefold() not in targets]
     save(path, cfg)
-    print(f"removed {len(removed)}: {', '.join(removed) or '-'}")
-    notfound = targets - {w.casefold() for w in removed}
+    print(f"removed {len(removed)}: {', '.join(str(w) for w in removed) or '-'}")
+    notfound = targets - {str(w).casefold() for w in removed}
     if notfound:
         print(f"not found: {', '.join(sorted(notfound))}")
     report(cfg)
@@ -128,7 +149,14 @@ def main():
     r = sub.add_parser("remove", help="remove words")
     r.add_argument("words", nargs="+", help="words to remove")
     args = p.parse_args()
-    cfg = load(args.path)
+    if args.cmd in ("add", "remove"):
+        try:
+            cfg = load(args.path, strict=True)
+        except TermsFileError as e:
+            print(f"[manage_terms] {e}; refusing to modify {args.path}", file=sys.stderr)
+            raise SystemExit(1)
+    else:
+        cfg = load(args.path)
     if args.cmd == "add":
         cmd_add(cfg, args.words, args.path)
     elif args.cmd == "list":

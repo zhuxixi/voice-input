@@ -75,3 +75,93 @@ class TestAddRemove(unittest.TestCase):
             with mock.patch("sys.stdout", new_callable=io.StringIO):
                 mt.cmd_add(cfg, ["Ollama"], path)
             self.assertEqual(mt.load(path)["corrections"], {"中端": "终端"})
+
+    def test_non_str_terms_do_not_raise_and_stay_removable(self):
+        cfg = {"terms": [123, {"a": 1}, "zima"], "hotwords": None, "corrections": {}}
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "terms.json")
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                mt.cmd_add(cfg, ["ollama"], path)
+            self.assertEqual(cfg["terms"], [123, {"a": 1}, "zima", "ollama"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                mt.cmd_remove(cfg, ["123"], path)
+            self.assertEqual(cfg["terms"], [{"a": 1}, "zima", "ollama"])
+
+
+class TestSave(unittest.TestCase):
+    def test_save_creates_missing_directories(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "does", "not", "exist", "terms.json")
+            mt.save(path, {"terms": ["zima"], "hotwords": None, "corrections": {}})
+            self.assertEqual(mt.load(path)["terms"], ["zima"])
+
+
+class TestDegradedLoad(unittest.TestCase):
+    def _main(self, argv):
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            mt.main()
+        return err.getvalue()
+
+    def test_corrupt_file_refuses_add_and_preserves_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "terms.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            before = open(path, "rb").read()
+            argv = ["manage_terms", "--path", path, "add", "x"]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as cm:
+                    mt.main()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("refusing to modify", err.getvalue())
+            self.assertIn(path, err.getvalue())
+            self.assertEqual(open(path, "rb").read(), before)
+
+    def test_non_dict_top_level_refuses_remove_and_preserves_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "terms.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('["zima"]')
+            before = open(path, "rb").read()
+            with self.assertRaises(SystemExit) as cm:
+                self._main(["manage_terms", "--path", path, "remove", "zima"])
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(open(path, "rb").read(), before)
+
+    def test_missing_file_is_not_degraded_first_add_creates_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "terms.json")
+            self._main(["manage_terms", "--path", path, "add", "zima"])
+            self.assertEqual(mt.load(path)["terms"], ["zima"])
+
+    def test_list_on_corrupt_file_stays_non_strict(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "terms.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            with mock.patch.object(mt, "fill_terms", return_value=([], None, False)):
+                err = self._main(["manage_terms", "--path", path, "list"])
+            self.assertIn("load failed", err)
+
+    def test_load_default_mode_still_warns_and_returns_empty_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "terms.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                cfg = mt.load(path)
+            self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}})
+            self.assertIn("load failed", err.getvalue())
+
+    def test_load_strict_raises_terms_file_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "terms.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            with self.assertRaises(mt.TermsFileError) as cm:
+                mt.load(path, strict=True)
+            self.assertIn(path, str(cm.exception))
