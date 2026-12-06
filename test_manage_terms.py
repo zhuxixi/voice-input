@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -99,7 +100,8 @@ class TestSave(unittest.TestCase):
 
 class TestDegradedLoad(unittest.TestCase):
     def _main(self, argv):
-        with mock.patch.object(sys, "argv", argv), \
+        with mock.patch.object(mt, "should_reexec", return_value=False), \
+                mock.patch.object(sys, "argv", argv), \
                 mock.patch("sys.stdout", new_callable=io.StringIO), \
                 mock.patch("sys.stderr", new_callable=io.StringIO) as err:
             mt.main()
@@ -112,7 +114,8 @@ class TestDegradedLoad(unittest.TestCase):
                 f.write("{not json")
             before = open(path, "rb").read()
             argv = ["manage_terms", "--path", path, "add", "x"]
-            with mock.patch.object(sys, "argv", argv), \
+            with mock.patch.object(mt, "should_reexec", return_value=False), \
+                    mock.patch.object(sys, "argv", argv), \
                     mock.patch("sys.stdout", new_callable=io.StringIO), \
                     mock.patch("sys.stderr", new_callable=io.StringIO) as err:
                 with self.assertRaises(SystemExit) as cm:
@@ -177,9 +180,10 @@ class TestDegradedLoad(unittest.TestCase):
                 with self.assertRaises(mt.TermsFileError):
                     mt.load(path, strict=True)
             with self.assertRaises(SystemExit) as ctx:
-                with mock.patch("sys.argv", ["manage_terms", "--path", path, "add", "x"]):
-                    with mock.patch("sys.stderr", new_callable=io.StringIO):
-                        mt.main()
+                with mock.patch.object(mt, "should_reexec", return_value=False):
+                    with mock.patch("sys.argv", ["manage_terms", "--path", path, "add", "x"]):
+                        with mock.patch("sys.stderr", new_callable=io.StringIO):
+                            mt.main()
             self.assertEqual(ctx.exception.code, 1)
             self.assertEqual(open(path, "rb").read(), before)
 
@@ -207,11 +211,95 @@ class TestReexecWithVenv(unittest.TestCase):
         with mock.patch("os.execv") as ex:
             mt.reexec_with_venv("/v/bin/python3", argv)
         ex.assert_called_once_with("/v/bin/python3", argv)
-        self.assertEqual(argv[0], "/v/bin/python3")        # 解释器占位符
-        self.assertEqual(argv[2:], ["--path", "/p", "add", "x"])  # 原样透传
 
     def test_oserror_degrades_not_raises(self):
         with mock.patch("os.execv", side_effect=OSError("no exec")):
             with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
                 mt.reexec_with_venv("/v/bin/python3", ["/v/bin/python3", "/x.py", "list"])
+        self.assertIn("re-exec failed", err.getvalue())
+
+
+class TestMainReexec(unittest.TestCase):
+    """A4/A4b/A5/A6/A10: main() 里的 reexec 接线。全部 mock 掉探测、load、cmd_*、execv,
+    既不真探测也不碰用户 terms.json;--path 指向 tmp。
+
+    exec mock 在调用瞬间记录 REEXEC_ENV 快照: 真实 execv 成功即替换进程、不会返回,
+    mock 下 main() 会继续走完(reexec_with_venv 返回后清掉标记),所以
+    "子进程继承防递归标记"只能在调用瞬间断言。"""
+
+    VENV = "/fake/venv/bin/python3"
+    CFG = {"terms": ["zima"], "hotwords": None, "corrections": {}}
+
+    def _run(self, *, probe, reexec_env=None, isfile=True, probe_raises=False):
+        captured = {}
+        ex_patch = mock.patch(
+            "os.execv",
+            side_effect=lambda *a, **k: captured.__setitem__(
+                "env", os.environ.get(mt.REEXEC_ENV)))
+        patches = [
+            mock.patch.object(sys, "argv",
+                              ["manage_terms", "--path", "/tmp/x.json", "list"]),
+            mock.patch.object(mt.os.path, "isfile", return_value=isfile),
+            mock.patch.object(mt, "load", return_value=dict(self.CFG)),
+            mock.patch.object(mt, "cmd_list"),
+            mock.patch.object(mt, "cmd_add"),
+            mock.patch.object(mt, "cmd_remove"),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+            mock.patch("sys.stderr", new_callable=io.StringIO),
+        ]
+        if probe_raises:
+            patches.insert(0, mock.patch.object(mt, "probe_status", side_effect=Exception("boom")))
+        else:
+            patches.insert(0, mock.patch.object(mt, "probe_status", return_value=probe))
+        env_patch = (mock.patch.dict(os.environ, {mt.REEXEC_ENV: reexec_env})
+                     if reexec_env else mock.patch.dict(os.environ, {}, clear=False))
+        with contextlib.ExitStack() as stk:
+            for p in patches:
+                stk.enter_context(p)
+            stk.enter_context(env_patch)
+            if reexec_env is None:
+                os.environ.pop(mt.REEXEC_ENV, None)
+            ex = stk.enter_context(ex_patch)
+            mt.main()
+            return ex, captured.get("env")
+
+    def test_a4_probe_fails_venv_exists_reexecs(self):
+        ex, env = self._run(probe={"ok": False, "reason": "x"})
+        ex.assert_called_once()
+        venv_py, argv = ex.call_args.args
+        self.assertEqual(argv[0], venv_py)                            # 占位符
+        self.assertEqual(argv[1], os.path.realpath(mt.__file__))      # realpath,非 abspath
+        self.assertEqual(argv[2:], ["--path", "/tmp/x.json", "list"])
+        self.assertEqual(env, "1")                                    # 防递归标记(exec 瞬间)
+
+    def test_a4b_probe_raises_treated_as_failure(self):
+        ex, env = self._run(probe=None, probe_raises=True)
+        ex.assert_called_once()
+        self.assertEqual(env, "1")
+
+    def test_a5_reexec_env_set_no_reexec(self):
+        ex, _ = self._run(probe={"ok": False}, reexec_env="1")
+        ex.assert_not_called()
+
+    def test_a6_probe_ok_no_reexec(self):
+        ex, _ = self._run(probe={"ok": True})
+        ex.assert_not_called()
+
+    def test_adj2_execv_failure_clears_reexec_env(self):
+        """ADJ-2: execv 抛 OSError 时, main() 清掉 REEXEC_ENV(避免后续同进程判定
+        误以为已重执行),stderr 含 re-exec failed。"""
+        with mock.patch.object(sys, "argv",
+                               ["manage_terms", "--path", "/tmp/x.json", "list"]), \
+                mock.patch.object(mt.os.path, "isfile", return_value=True), \
+                mock.patch.object(mt, "probe_status", return_value={"ok": False}), \
+                mock.patch.object(mt, "load", return_value=dict(self.CFG)), \
+                mock.patch.object(mt, "cmd_list"), \
+                mock.patch("os.execv", side_effect=OSError("no exec")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(mt.REEXEC_ENV, None)
+            mt.main()
+            env = os.environ.get(mt.REEXEC_ENV)
+        self.assertIsNone(env)
         self.assertIn("re-exec failed", err.getvalue())

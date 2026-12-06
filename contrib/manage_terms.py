@@ -179,6 +179,15 @@ def main():
     r = sub.add_parser("remove", help="remove words")
     r.add_argument("words", nargs="+", help="words to remove")
     args = p.parse_args()
+    venv_py = os.path.join(REPO_DIR, "venv", "bin", "python3")
+    try:
+        probe_ok = probe_status()["ok"]
+    except Exception:
+        probe_ok = False          # terms.py 契约上不抛,这里是纵深防御(spec §7)
+    if should_reexec(probe_ok, venv_py, os.environ.get(REEXEC_ENV) == "1"):
+        os.environ[REEXEC_ENV] = "1"
+        reexec_with_venv(venv_py, [venv_py, os.path.realpath(__file__), *sys.argv[1:]])
+        os.environ.pop(REEXEC_ENV, None)      # exec 失败才会到这里;清掉免得后续判定误以为已重执行
     if args.cmd in ("add", "remove"):
         try:
             cfg = load(args.path, strict=True)
