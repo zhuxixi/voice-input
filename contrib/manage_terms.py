@@ -31,6 +31,21 @@ class TermsFileError(RuntimeError):
 
 REEXEC_ENV = "VOICE_INPUT_MANAGE_TERMS_REEXEC"   # child sees it set and skips re-exec
 
+VENV_PY = os.path.join(REPO_DIR, "venv", "bin", "python3")   # re-exec target interpreter
+
+
+def _under_venv(venv_py: str = VENV_PY) -> bool:
+    """True when this process is running inside the venv that owns venv_py.
+
+    Compares sys.prefix (the venv root when inside a venv) rather than the
+    executable path: on a standard `python3 -m venv`, bin/python3 is a symlink
+    to the system interpreter, so realpath() collapses both to the same binary
+    and an executable-path comparison would wrongly report "under venv" from
+    the system interpreter.
+    """
+    venv_dir = os.path.dirname(os.path.dirname(venv_py))
+    return os.path.realpath(sys.prefix) == os.path.realpath(venv_dir)
+
 
 def should_reexec(probe_ok: bool, venv_py: str, already: bool) -> bool:
     """Whether to rerun under the venv interpreter: probe failed, venv exists,
@@ -41,9 +56,9 @@ def should_reexec(probe_ok: bool, venv_py: str, already: bool) -> bool:
     """
     if probe_ok or already or not os.path.isfile(venv_py):
         return False
-    # Already running under the venv interpreter (e.g. venv lacks tokenizers):
-    # exec'ing into the same interpreter buys nothing and costs one probe.
-    return os.path.realpath(sys.executable) != os.path.realpath(venv_py)
+    # Already running inside this venv (e.g. venv lacks tokenizers): exec'ing
+    # into the same interpreter buys nothing and costs one probe.
+    return not _under_venv(venv_py)
 
 
 def reexec_with_venv(venv_py: str, argv: list) -> None:
@@ -145,7 +160,7 @@ def report(cfg):
                   "is NOT fed to Whisper — delete low-value words to make room.")
     if estimated:
         st = probe_status()
-        if os.path.realpath(sys.executable) == os.path.realpath(os.path.join(REPO_DIR, "venv", "bin", "python3")):
+        if _under_venv():
             print(f"note: tokenizer unavailable under the venv interpreter ({st['reason']}); "
                   "check venv packages / model snapshots")
         else:
@@ -198,7 +213,7 @@ def main():
     r = sub.add_parser("remove", help="remove words")
     r.add_argument("words", nargs="+", help="words to remove")
     args = p.parse_args()
-    venv_py = os.path.join(REPO_DIR, "venv", "bin", "python3")
+    venv_py = VENV_PY
     try:
         probe_ok = probe_status()["ok"]
     except Exception as e:

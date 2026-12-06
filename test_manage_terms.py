@@ -65,7 +65,10 @@ class TestReportWording(unittest.TestCase):
         return out.getvalue()
 
     def test_a7_estimated_truncation_is_soft(self):
-        out = self._report(26, 197, True)
+        # Pin sys.prefix outside the venv so the hint assertion holds no matter
+        # which interpreter (system or repo venv) runs the suite.
+        with mock.patch.object(mt.sys, "prefix", "/usr"):
+            out = self._report(26, 197, True)
         self.assertNotIn("is NOT fed to Whisper", out)
         self.assertIn("MAY not fit", out)
         self.assertIn("exact counts need the venv interpreter (see README Installation)", out)
@@ -73,13 +76,13 @@ class TestReportWording(unittest.TestCase):
 
     def test_estimated_under_venv_interpreter_points_at_packages(self):
         cfg = {"terms": list(self.WORDS), "hotwords": None, "corrections": {}}
-        venv_py = os.path.join(mt.REPO_DIR, "venv", "bin", "python3")
+        venv_dir = os.path.dirname(os.path.dirname(mt.VENV_PY))
         with mock.patch.object(mt, "fill_terms",
                                return_value=(self.WORDS[:26], 197, True)), \
                 mock.patch.object(mt, "probe_status",
                                   return_value={"ok": False, "reason": "no tokenizer",
                                                 "path": None, "engine": "", "model": ""}), \
-                mock.patch.object(mt.sys, "executable", venv_py), \
+                mock.patch.object(mt.sys, "prefix", venv_dir), \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             mt.report(cfg)
         text = out.getvalue()
@@ -101,6 +104,7 @@ class TestReportWording(unittest.TestCase):
             stk.enter_context(mock.patch.object(sys, "argv",
                               ["manage_terms", "--path", "/tmp/x.json", "list"]))
             stk.enter_context(mock.patch.object(mt.os.path, "isfile", return_value=False))
+            stk.enter_context(mock.patch.object(mt.sys, "prefix", "/usr"))   # not under the repo venv
             stk.enter_context(mock.patch.object(mt, "probe_status",
                               return_value={"ok": False, "reason": "x", "path": None,
                                             "engine": "", "model": ""}))
@@ -275,11 +279,32 @@ class TestShouldReexec(unittest.TestCase):
 
     def test_no_reexec_when_already_under_venv_interpreter(self):
         with tempfile.TemporaryDirectory() as d:
-            venv_py = os.path.join(d, "python3")
+            venv_py = os.path.join(d, "venv", "bin", "python3")
+            os.makedirs(os.path.dirname(venv_py))
             open(venv_py, "w").close()
-            with mock.patch.object(mt.sys, "executable", venv_py):
+            venv_dir = os.path.dirname(os.path.dirname(venv_py))
+            with mock.patch.object(mt.sys, "prefix", venv_dir):
                 self.assertFalse(mt.should_reexec(False, venv_py, False))
-            with mock.patch.object(mt.sys, "executable", os.path.join(d, "other-python")):
+            with mock.patch.object(mt.sys, "prefix", "/usr"):
+                self.assertTrue(mt.should_reexec(False, venv_py, False))
+
+    def test_reexec_fires_when_venv_python_symlinks_to_system(self):
+        """Regression for the realpath-collapse bug: on a standard
+        `python3 -m venv`, bin/python3 is a symlink to the system interpreter,
+        so realpath(venv_py) == realpath(sys.executable) and an executable-path
+        comparison would wrongly conclude "already under the venv" from the
+        system interpreter, silently suppressing the re-exec. sys.prefix is
+        immune because it is the venv root only when running inside a venv."""
+        target = sys.executable if sys.executable and os.path.exists(sys.executable) else None
+        if target is None and os.path.exists("/usr/bin/python3"):
+            target = "/usr/bin/python3"
+        if target is None:
+            self.skipTest("no interpreter path available to symlink to")
+        with tempfile.TemporaryDirectory() as d:
+            venv_py = os.path.join(d, "venv", "bin", "python3")
+            os.makedirs(os.path.dirname(venv_py))
+            os.symlink(target, venv_py)
+            with mock.patch.object(mt.sys, "prefix", "/usr"):
                 self.assertTrue(mt.should_reexec(False, venv_py, False))
 
 
@@ -319,6 +344,7 @@ class TestMainReexec(unittest.TestCase):
             mock.patch.object(sys, "argv",
                               ["manage_terms", "--path", "/tmp/x.json", "list"]),
             mock.patch.object(mt.os.path, "isfile", return_value=isfile),
+            mock.patch.object(mt.sys, "prefix", "/usr"),   # not under the repo venv
             mock.patch.object(mt, "load", return_value=dict(self.CFG)),
             mock.patch.object(mt, "cmd_add"),
             mock.patch.object(mt, "cmd_remove"),
@@ -346,7 +372,7 @@ class TestMainReexec(unittest.TestCase):
         ex, env, cmd_list, _ = self._run(probe={"ok": False, "reason": "x"})
         ex.assert_called_once()
         venv_py, argv = ex.call_args.args
-        self.assertEqual(venv_py, os.path.join(mt.REPO_DIR, "venv", "bin", "python3"))
+        self.assertEqual(venv_py, mt.VENV_PY)
         self.assertEqual(argv[0], venv_py)                            # placeholder
         self.assertEqual(argv[1], os.path.realpath(mt.__file__))      # realpath, not abspath
         self.assertEqual(argv[2:], ["--path", "/tmp/x.json", "list"])
@@ -376,6 +402,7 @@ class TestMainReexec(unittest.TestCase):
         with mock.patch.object(sys, "argv",
                                ["manage_terms", "--path", "/tmp/x.json", "list"]), \
                 mock.patch.object(mt.os.path, "isfile", return_value=True), \
+                mock.patch.object(mt.sys, "prefix", "/usr"), \
                 mock.patch.object(mt, "probe_status", return_value={"ok": False}), \
                 mock.patch.object(mt, "load", return_value=dict(self.CFG)), \
                 mock.patch.object(mt, "cmd_list"), \
