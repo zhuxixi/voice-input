@@ -3,6 +3,7 @@ Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T15:38:00+08:00 — 处置 round 2 的 1 真缺口 + 5 细化
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T15:52:00+08:00 — 处置 round 3 的 3 细化（收敛轮）
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T19:30:00+08:00 — 同步 CR round 1/2 的实现变更：`_under_venv`（sys.prefix）、venv 专属提示、父进程已在 venv 下的边界行
+Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T19:42:00+08:00 — CR round 3：D3 片段/说明、§4 数据流、§9 交付物同步到同一版本（消除 spec 内部自相矛盾）
 
 # #52 设计：manage_terms 自愈切 venv + 估算措辞分层
 
@@ -38,7 +39,7 @@ Issue: https://github.com/zhuxixi/voice-input/issues/52
 
 ### D1 自愈重执行（`os.execv`）
 
-新增两个函数：
+新增模块常量 `VENV_PY` 与三个函数（`_under_venv` / `should_reexec` / `reexec_with_venv`）：
 
 ```python
 REEXEC_ENV = "VOICE_INPUT_MANAGE_TERMS_REEXEC"   # 防递归标记
@@ -98,11 +99,16 @@ def main():
             print(f"note: term #{len(kept) + 1} onward ({len(words) - len(kept)} word(s)) "
                   "is NOT fed to Whisper — delete low-value words to make room.")
     if estimated:
-        print("note: exact counts need the venv interpreter "
-              "(see README Installation)")
+        if _under_venv():
+            # venv 解释器已在用，install 提示指向错误；给出真实原因
+            print(f"note: tokenizer unavailable under the venv interpreter "
+                  f"({probe_status()['reason']}); check venv packages / model snapshots")
+        else:
+            print("note: exact counts need the venv interpreter "
+                  "(see README Installation)")
 ```
 
-两句话的分工：截断行（`MAY not fit` / `is NOT fed`）只说截断；末尾提示只说 venv，且**只在 `estimated=True` 时出现**——自愈落地后它只在 venv 不存在的机器上可见。exact 模式下两行都不打末尾提示。
+两句话的分工：截断行（`MAY not fit` / `is NOT fed`）只说截断；末尾提示只说「为什么是估算」，且**只在 `estimated=True` 时出现**，按 `_under_venv()` 分叉——不在 venv 下打 install 提示（自愈落地后它只在 venv 不存在的机器上可见），已在 venv 下打带真实原因的 venv 专属提示（venv 缺包或无快照，装 venv 没用）。exact 模式下两行都不打末尾提示。
 
 ### D4 不改 `terms.py`
 
@@ -122,7 +128,7 @@ def main():
    │
    └─ load / cmd_* / report
            estimated=False → 精确报告 + 硬断言截断行（原样）
-           estimated=True  → 估算报告 + 软措辞 + venv 安装提示
+           estimated=True  → 估算报告 + 软措辞 + 末尾提示（不在 venv 下：install 提示；已在 venv 下：venv 专属提示，含 probe reason）
 ```
 
 ## 5. 可测性拆分
@@ -147,7 +153,8 @@ def main():
 | A4b | `probe_status()` 抛异常时视为 `ok=False` | 自动化（unit） | 同 A4 的 mock 清单，但 `probe_status` 的 `side_effect=Exception("boom")` | `execv` 仍被调一次；`main()` 不抛（§7 第 5 行的纵深防御有验收） |
 | A5 | `main()` 接线：防递归 | 自动化（unit） | 同 A4 的 mock 清单，但预置 `REEXEC_ENV=1` | `execv` 不被调；mock 的 `cmd_list` 被调（走原路径） |
 | A6 | `main()` 接线：探测成功不重执行 | 自动化（unit） | 同 A4 的 mock 清单，但 `probe_status→{"ok":True}` | `execv` 不被调；mock 的 `cmd_list` 被调 |
-| A7 | 估算措辞 | 自动化（unit） | mock `fill_terms→(kept[:26], 197, True)` | 输出**无** `is NOT fed to Whisper`；**含** `MAY not fit`；**含** `exact counts need the venv interpreter (see README Installation)` |
+| A7 | 估算措辞（不在 venv 下） | 自动化（unit） | mock `fill_terms→(kept[:26], 197, True)`，`sys.prefix` 钉为 `/usr`（非 venv 根；否则在 venv 解释器下跑套件会走另一分支） | 输出**无** `is NOT fed to Whisper`；**含** `MAY not fit`；**含** `exact counts need the venv interpreter (see README Installation)` |
+| A7b | 估算措辞（已在 venv 下） | 自动化（unit） | mock `fill_terms→(kept<words, t, True)`，`sys.prefix` 钉为 venv 根，`probe_status` 返回带 `reason` | 输出**含** `tokenizer unavailable under the venv interpreter (<reason>)`；**不含** `see README Installation` |
 | A8 | exact 不回归 | 自动化（unit） | 既有 `test_truncation_note_names_first_ineffective_index` 与 `test_reports_capacity_not_word_cap` | 仍通过 |
 | A8c | **既有 main() 驱动测试补 reexec mock** | 自动化（unit） | `TestDegradedLoad` 的 **5 个 `mt.main()` 驱动用例**，物理调用点 3 处：`:105`（`_main` 共享 helper，覆盖 `:125/:136/:142`）、`:119`、`:182`——全部补 `mock.patch.object(mt, "probe_status", return_value={"ok": True, ...})`（或 patch `should_reexec→False`）。**不补则本机系统 python3 无 tokenizers + venv 存在 → 真触发 `os.execv`，unittest 进程被替换、套件静默消失 exit 0（round 2 R2-G1 实测）** | 补 mock 后 `python3 -m unittest test_manage_terms` 全绿且跑完仍回到 unittest 汇总行 |
 | A8b | exact 截断硬断言守护 | 自动化（unit） | **新增**：mock `fill_terms→(kept[:26], 197, False)` | 输出含 `is NOT fed to Whisper`；**不含** `MAY not fit`；**不含** `see README Installation`（exact 模式不打末尾提示） |
@@ -178,7 +185,7 @@ def main():
 
 ## 9. 交付物
 
-- `contrib/manage_terms.py`：`REEXEC_ENV`、`should_reexec`、`reexec_with_venv`、`main()` 接线、`report()` 措辞分层。
+- `contrib/manage_terms.py`：`REEXEC_ENV`、`VENV_PY`、`_under_venv()`、`should_reexec`、`reexec_with_venv`、`main()` 接线、`report()` 措辞分层（含 `_under_venv()` 分叉）。
 - `test_manage_terms.py`：新增 A1–A7、A4b、A8b、A10 用例；**改造既有 5 处 `mt.main()` 驱动测试补 reexec 路径 mock（A8c）**。
 - `README.md` / `README.zh-CN.md`：无需改动（脚本自愈后裸 `python3` 示例即正确）；若 README 有 manage_terms 用法段，补一句「自动使用 venv」。**（实现时核对：当前 README 无该段。）**
 - SKILL.md 同步：post-merge 部署侧，不进 PR。
