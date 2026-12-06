@@ -386,7 +386,8 @@ Use `arecord -l` only to troubleshoot raw devices, not to pick the capture devic
 | `voice_hold.py` / `contrib/voice-hold.service` | Wayland hold-to-talk daemon (evdev listener + GTK indicator) and its systemd user unit (#18) |
 | `test-mic.sh` | Microphone test |
 | `download-model.sh` / `download-model.py` | Model download (hf-mirror.com mirror + DoH DNS workaround for polluted DNS) |
-| `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` | Unit tests (stdlib `unittest`; 13 modules) |
+| `package.json` | pi skills package manifest: `pi.skills` points at `./skills`, so pi loads the in-repo skills (#56) |
+| `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` / `test_skill_package.py` | Unit tests (stdlib `unittest`; 14 modules) |
 | `bench/` | NPU/CPU transcription benchmark + hold-latency benchmark and archived results (`npu-bench.py` #17, `hold-latency.py` #25) |
 | `docs/` | Design documents (mostly Chinese; the newer `superpowers/` plans are English) |
 
@@ -474,7 +475,7 @@ The author's setup, for reference:
 ## Testing
 
 ```bash
-python3 -m unittest test_terms test_manage_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard -v
+python3 -m unittest test_terms test_manage_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard test_skill_package -v
 venv/bin/python3 -m unittest test_engine -v   # engine/CUDA contract (needs numpy in process)
 venv/bin/python3 -m unittest test_vad_trim -v   # VAD cases (TestSpeechSpans / TestEndToEnd)
 ```
