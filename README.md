@@ -327,7 +327,11 @@ Notes:
   snapshot's `tokenizer.json` can be used; when none is loadable the list is
   fitted with a conservative estimate and a one-time stderr note.
 - **`hotwords`** — `null`, a list, or a space-separated string forwarded to
-  faster-whisper's `hotwords` parameter.
+  faster-whisper's `hotwords` parameter. Measured on cuda + large-v3 with 131
+  proper-noun clips (#53): for single-window dictation it gave no recall gain
+  over `initial_prompt`, raised the hotword-insertion rate 3× and added ~35 ms,
+  so it is not recommended. The Chinese intro sentence in `build_prompt` stays —
+  a bare word list scored lower.
 - **`corrections`** — deterministic wrong→right replacements applied after
   transcription (#33): the safety net hotwords can't provide for stable
   mishearings (misheard `sql` corrected to `skill`, `批诏` to `pjob`). Keys containing only

@@ -257,7 +257,7 @@ transcribe_once.py 自动吃到词表。常驻转写 worker（#25）让模型跨
 ```
 
 - **`terms`**：词表列表，拼入 Whisper `initial_prompt`，引导识别你的专有名词（项目名、术语等）。容量按 token 预算（#33/#50）：`MAX_PROMPT_TOKENS = 200`，用 Whisper tokenizer 实测计数（中文词约可容纳 45–50 个）。**没有词数上限**：探测任意已安装 Whisper 快照的 `tokenizer.json`；都不可用时按保守估算装填并在 stderr 提示一次。
-- **`hotwords`**：`null`、列表或空格分隔字符串，透传给 faster-whisper 的 `hotwords` 参数
+- **`hotwords`**：`null`、列表或空格分隔字符串，透传给 faster-whisper 的 `hotwords` 参数。实测（#53，131 条专名样本，cuda + large-v3）：单窗口口述下相对 `initial_prompt` 无增益、热词插入率升 3 倍、延迟 +35 ms，不建议开启；`build_prompt` 的中文引导句保留（裸词列表命中率更低）
 - **`corrections`**：转写后的确定性纠错表（#33），热词治不了的稳定误识别由它兜底（误识别的 `sql` 纠正为 `skill`、`批诏` 纠正为 `pjob`）。只含 `[A-Za-z0-9_-]` 的键按整词、大小写不敏感匹配；其余键按字面量子串匹配。单趟替换、长键优先、不链式；值为空串即删除。所有引擎生效，在上屏/归档前应用
 - **健壮性**：文件缺失、格式损坏或非 UTF-8 都不会中断转写——自动降级为无热词转写并打印告警
 - **全引擎生效**：cuda/cpu（faster-whisper）与 npu（stateful 管线，#27）均支持
