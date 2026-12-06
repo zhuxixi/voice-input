@@ -8,6 +8,7 @@
 
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -15,8 +16,54 @@ import sys
 DEFAULT_TERMS_PATH = os.path.expanduser("~/.config/voice-input/terms.json")
 
 MAX_PROMPT_TOKENS = 200   # Whisper initial_prompt 硬限 224 - 24 安全余量(引导语/分隔符波动)
-FALLBACK_TERM_CAP = 30    # 无 tokenizer 可用时的旧行为(terms[:30])
+EST_BASE = 1                 # 每次计数的基础开销
+EST_CJK_PER_CHAR = 2.4       # 校准自 381 条真实听写文本(永不低估的最小档)
+EST_ASCII_PER_CHAR = 0.45
 _ASCII_WORD_KEY = re.compile(r"[A-Za-z0-9_-]+\Z")
+
+
+def estimate_tokens(text: str) -> int:
+    """保守 token 上界估算: 无 tokenizer 时的度量替代(不是精确计数)。
+
+    校准见 docs/superpowers/specs/2026-12-05-remove-30-word-cap-design.md D1:
+    2.4/0.45 在 381 条真实文本上 0 次低估,最小 估算/实际 = 1.12。因此按估算值
+    卡 200 预算 <=> 实际 <= 224 硬限,构造上不越界。非 str 输入转 str,不抛。
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    total = float(EST_BASE)
+    for ch in text:
+        total += EST_CJK_PER_CHAR if ord(ch) >= 128 else EST_ASCII_PER_CHAR
+    return int(math.ceil(total))
+
+
+def tokenizer_candidates(bases: list, hub_root: str) -> list[str]:
+    """tokenizer.json 候选路径: 配置模型目录优先, 其余任意已装 Whisper 快照兜底。
+
+    所有 Whisper 快照共享同一 50258 BPE 词表(实测 vocab hash 一致),因此拿别的
+    快照计数等价。顺序按 sorted() 钉死,不依赖文件系统枚举(#50 D2)。
+    #33 D2 的「不发明基目录」: hub_root 由调用方从 engine.snapshots_base 推出。
+    """
+    seen = set()
+    out = []
+
+    def _add(path):
+        real = os.path.abspath(path)
+        if real in seen:
+            return
+        seen.add(real)
+        out.append(real)
+
+    for base in bases or []:
+        if not base:
+            continue
+        for path in sorted(glob.glob(os.path.join(base, "*", "tokenizer.json"))):
+            _add(path)
+    if hub_root:
+        pattern = os.path.join(hub_root, "models--*hisper*", "snapshots", "*", "tokenizer.json")
+        for path in sorted(glob.glob(pattern)):
+            _add(path)
+    return out
 
 
 def load_terms(path: str = DEFAULT_TERMS_PATH) -> dict:
@@ -86,80 +133,160 @@ def apply_corrections(text, corrections):
     return apply_corrections_counted(text, corrections)[0]
 
 
-_TOKENIZER_STATE = {"probed": False, "counter": None, "warned": False}
+_TOKENIZER_STATE = {"probed": False, "counter": None, "warned": False,
+                    "reason": "", "path": None, "engine": "", "model": ""}
+
+
+def _fail_probe(reason):
+    """记录降级原因并返回 None(不抛)。探测失败同样计入已探测状态(含失败缓存)。
+
+    同时清空上次成功留下的 path/engine/model: 失败后不得残留陈旧的成功现场。
+    """
+    _TOKENIZER_STATE.update({"reason": reason, "probed": True, "counter": None,
+                             "path": None, "engine": "", "model": ""})
+    return None
 
 
 def _probe_counter():
-    """按引擎拼路径找 whisper tokenizer.json,返回计数函数或 None。spec D2。
+    """按候选顺序尝试加载 whisper tokenizer.json,成功返回计数函数。
 
-    模型名解析与 _model_label 同构(env 覆盖 > 引擎默认);npu 走 ov_snapshots_base,
-    cuda/cpu/auto 走 Systran ct2 快照目录。进程内结果(含失败)由 _token_count 缓存。
+    候选 = 配置模型快照优先 + 任意已装 Whisper 快照兜底(#50 D2)。加载失败跳到
+    下一个候选;全部失败返回 None 并把原因写进 _TOKENIZER_STATE,由 probe_status
+    对外暴露(#50 D3)。任何异常都不外抛:降级不得阻断转写。
     """
     try:
         import engine
-    except Exception:
-        return None
+    except Exception as e:
+        return _fail_probe(f"engine import failed: {e}")
     try:
         name = engine.engine_name(dict(os.environ))
         model = os.environ.get(engine.ENV_MODEL) or engine.default_model(name)
-        base = engine.ov_snapshots_base(model) if name == "npu" else engine.snapshots_base(model)
-        candidates = sorted(glob.glob(os.path.join(base, "*", "tokenizer.json")))
+        base, hub_root = None, None
+        try:
+            base = (engine.ov_snapshots_base(model) if name == "npu"
+                    else engine.snapshots_base(model))
+            hub_root = os.path.dirname(os.path.dirname(base))
+        except Exception:
+            base, hub_root = None, None
+        candidates = tokenizer_candidates([base] if base else [], hub_root)
         if not candidates:
-            return None
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(candidates[0])  # 首个快照目录,与 resolve_model_path 取向一致
-        return lambda text: len(tok.encode(" " + text.strip()).ids)
-    except Exception:
-        return None
+            return _fail_probe(f"no tokenizer.json under {hub_root}")
+        try:
+            from tokenizers import Tokenizer
+        except Exception as e:
+            return _fail_probe(f"tokenizers unavailable: {e}")
+        last_error = None
+        for path in candidates:
+            try:
+                tok = Tokenizer.from_file(path)
+            except Exception as e:
+                last_error = e
+                continue
+            counter = lambda text: len(tok.encode(" " + text.strip()).ids)
+            _TOKENIZER_STATE.update({"reason": "", "path": path, "engine": name,
+                                     "model": model, "counter": counter,
+                                     "probed": True})
+            return counter
+        return _fail_probe(f"all candidates failed to load: {last_error}")
+    except Exception as e:
+        return _fail_probe(f"probe crashed: {e}")
 
 
 def _token_count(text):
     """首次调用探测 tokenizer 并缓存结果(含失败,常驻 worker 不重探 IO)。spec D2。"""
     if not _TOKENIZER_STATE["probed"]:
         _TOKENIZER_STATE["probed"] = True
-        _TOKENIZER_STATE["counter"] = _probe_counter()
+        if _TOKENIZER_STATE["counter"] is None:
+            _probe_counter()          # 探测自己写 probed/counter/reason
     counter = _TOKENIZER_STATE["counter"]
     return counter(text) if counter else None
 
 
-def build_prompt(terms: list, token_count=_token_count) -> "str | None":
-    """把 terms 嵌入一句自然中文,作为 Whisper initial_prompt(解码上文)。
+def probe_status() -> dict:
+    """tokenizer 探测状态快照。未探测时先触发一次探测(与首次计数同语义)。
 
-    空 terms 或非 list(string/int/dict) -> None(transcribe 不传 prompt,等价现状)。
-    非 list 时逐词 join 会抛 TypeError 或被逐字符 join 成乱码,故 isinstance 守卫。
-    词粒度贪心装填,整句(含引导语)<= MAX_PROMPT_TOKENS;至少保留一个词。
-    token_count 返回 None(无 tokenizer)时回退 terms[:30] = 旧行为逐字节一致。
-    措辞是实测调优点。
+    供 manage_terms 与测试读取;不改转写主路径。ok=False 时 reason 必非空。
+    """
+    if not _TOKENIZER_STATE["probed"]:
+        _token_count("")
+    ok = _TOKENIZER_STATE["counter"] is not None
+    return {
+        "ok": ok,
+        "reason": "" if ok else (_TOKENIZER_STATE.get("reason") or "tokenizer unavailable"),
+        "path": _TOKENIZER_STATE.get("path"),
+        "engine": _TOKENIZER_STATE.get("engine", ""),
+        "model": _TOKENIZER_STATE.get("model", ""),
+    }
+
+
+_INTRO = "以下是本次内容可能涉及的术语:"
+
+
+def _warn_estimate_once():
+    """估算降级只提示一行(进程内一次)。"""
+    if not _TOKENIZER_STATE["warned"]:
+        _TOKENIZER_STATE["warned"] = True
+        reason = _TOKENIZER_STATE.get("reason") or "unknown"
+        print(f"[voice-input] terms: tokenizer unavailable (reason: {reason}); "
+              "using conservative estimate, no word cap", file=sys.stderr)
+
+
+def fill_terms(terms, token_count=_token_count):
+    """按 token 预算装填词表,返回 (kept, tokens, estimated)。
+
+    容量只有一个终止条件: token 预算。counter 不可用(callable 缺失或返回 None)
+    时用 estimate_tokens 继续装填,并把 estimated 置 True(#50 D1)。
+    首词即便超预算也保留(沿用 #33 行为),但仍打印截断提示(降级必须可见)。
+    estimated 只反映最终 final 计数那次调用: 混用计数函数时可能装填阶段已在估算、
+    最终却报 estimated=False(真实 _token_count 的 counter 缓存全有或全无,不会触发)。
+    永不抛:降级不得阻断转写。
     """
     if not isinstance(terms, list) or not terms:
-        return None
-    intro = "以下是本次内容可能涉及的术语:"
+        return [], None, False
     kept = []
+    budget_hit = False
     for term in terms:
-        prompt = intro + "、".join([*kept, str(term)]) + "。"
+        prompt = _INTRO + "、".join([*kept, str(term)]) + "。"
         n = None
-        if token_count is not None:
+        if callable(token_count):
             try:
                 n = token_count(prompt)
             except Exception:
                 n = None
         if n is None:
-            if not _TOKENIZER_STATE["warned"]:
-                _TOKENIZER_STATE["warned"] = True
-                print("[voice-input] terms: tokenizer unavailable, "
-                      f"falling back to {FALLBACK_TERM_CAP}-word cap", file=sys.stderr)
-            return intro + "、".join(str(t) for t in terms[:FALLBACK_TERM_CAP]) + "。"
-        if n <= MAX_PROMPT_TOKENS or not kept:
-            kept.append(str(term))
-            if n > MAX_PROMPT_TOKENS:  # 首词单独就超预算:保留它,停止
-                print(f"[voice-input] terms: kept {len(kept)}/{len(terms)} words "
-                      f"(token budget {MAX_PROMPT_TOKENS})", file=sys.stderr)
+            n = estimate_tokens(prompt)
+            _warn_estimate_once()
+        if n > MAX_PROMPT_TOKENS:
+            budget_hit = True
+            if kept:
                 break
-            continue
+        kept.append(str(term))
+    final = _INTRO + "、".join(kept) + "。"
+    tokens, estimated = None, False
+    if callable(token_count):
+        try:
+            tokens = token_count(final)
+        except Exception:
+            tokens = None
+    if tokens is None:
+        tokens, estimated = estimate_tokens(final), True
+        _warn_estimate_once()
+    if budget_hit:
         print(f"[voice-input] terms: kept {len(kept)}/{len(terms)} words "
               f"(token budget {MAX_PROMPT_TOKENS})", file=sys.stderr)
-        break
-    return intro + "、".join(kept) + "。"
+    return kept, tokens, estimated
+
+
+def build_prompt(terms, token_count=_token_count):
+    """把 terms 嵌入一句自然中文,作为 Whisper initial_prompt(解码上文)。
+
+    薄包装: 容量决策全在 fill_terms(#50 D4),这里只负责包装与 None 语义。
+    空/非 list -> None(transcribe 不传 prompt)。
+    """
+    kept, _tokens, _estimated = fill_terms(terms, token_count)
+    if not kept:
+        return None
+    return _INTRO + "、".join(kept) + "。"
 
 
 def build_transcribe_kwargs(cfg: dict) -> dict:

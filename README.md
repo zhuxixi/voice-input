@@ -321,10 +321,11 @@ Notes:
 
 - **`terms`** — a list of words or phrases embedded into the Whisper `initial_prompt`
   to bias recognition toward your vocabulary (proper nouns,
-  project names, technical terms). Fitting is budget-driven (#33): up to
-  `MAX_PROMPT_TOKENS = 200` tokens measured with the bundled tokenizer (≈45–50
-  Chinese words; falls back to the legacy 30-word cap when no tokenizer is
-  found).
+  project names, technical terms). Fitting is budget-driven (#33/#50): up to
+  `MAX_PROMPT_TOKENS = 200` tokens measured with a Whisper tokenizer (≈45–50
+  Chinese words). There is **no word-count cap**: any installed Whisper
+  snapshot's `tokenizer.json` can be used; when none is loadable the list is
+  fitted with a conservative estimate and a one-time stderr note.
 - **`hotwords`** — `null`, a list, or a space-separated string forwarded to
   faster-whisper's `hotwords` parameter.
 - **`corrections`** — deterministic wrong→right replacements applied after
@@ -381,7 +382,7 @@ Use `arecord -l` only to troubleshoot raw devices, not to pick the capture devic
 | `voice_hold.py` / `contrib/voice-hold.service` | Wayland hold-to-talk daemon (evdev listener + GTK indicator) and its systemd user unit (#18) |
 | `test-mic.sh` | Microphone test |
 | `download-model.sh` / `download-model.py` | Model download (hf-mirror.com mirror + DoH DNS workaround for polluted DNS) |
-| `test_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` | Unit tests (stdlib `unittest`; 12 modules) |
+| `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` | Unit tests (stdlib `unittest`; 13 modules) |
 | `bench/` | NPU/CPU transcription benchmark + hold-latency benchmark and archived results (`npu-bench.py` #17, `hold-latency.py` #25) |
 | `docs/` | Design documents (mostly Chinese; the newer `superpowers/` plans are English) |
 
@@ -469,7 +470,7 @@ The author's setup, for reference:
 ## Testing
 
 ```bash
-python3 -m unittest test_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard -v
+python3 -m unittest test_terms test_manage_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard -v
 venv/bin/python3 -m unittest test_engine -v   # engine/CUDA contract (needs numpy in process)
 venv/bin/python3 -m unittest test_vad_trim -v   # VAD cases (TestSpeechSpans / TestEndToEnd)
 ```
