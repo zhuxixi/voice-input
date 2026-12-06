@@ -7,6 +7,9 @@ so the script and the runtime can never disagree about the limit (#50 D4).
 
 Commands: add, list, remove. Standard library only; `terms.json` is re-read on
 every recording, so edits take effect immediately.
+
+When the tokenizer is unreachable, the script re-execs itself with the repo
+venv interpreter so capacity reporting can fall back to exact counts.
 """
 
 import argparse
@@ -26,23 +29,30 @@ class TermsFileError(RuntimeError):
     """terms.json exists but cannot be parsed; destructive commands must not proceed."""
 
 
-REEXEC_ENV = "VOICE_INPUT_MANAGE_TERMS_REEXEC"   # 子进程看到即不再尝试 re-exec
+REEXEC_ENV = "VOICE_INPUT_MANAGE_TERMS_REEXEC"   # child sees it set and skips re-exec
 
 
-def should_reexec(probe_ok, venv_py, already):
-    """是否应改用 venv 解释器重跑: 探测失败 + venv 存在 + 本进程不是重执行产物。
+def should_reexec(probe_ok: bool, venv_py: str, already: bool) -> bool:
+    """Whether to rerun under the venv interpreter: probe failed, venv exists,
+    not already re-exec'd, and not already running under the venv interpreter.
 
-    纯判定(os.path.isfile 是唯一 IO)。already=True 表示 REEXEC_ENV 已置位,
-    用来阻断 venv 里仍探测失败时的无限递归。
+    Pure decision (os.path.isfile is the only IO). already=True means REEXEC_ENV
+    is set, which stops infinite recursion when the probe still fails inside the venv.
     """
-    return (not probe_ok) and os.path.isfile(venv_py) and not already
+    if probe_ok or already or not os.path.isfile(venv_py):
+        return False
+    # Already running under the venv interpreter (e.g. venv lacks tokenizers):
+    # exec'ing into the same interpreter buys nothing and costs one probe.
+    return os.path.realpath(sys.executable) != os.path.realpath(venv_py)
 
 
-def reexec_with_venv(venv_py, argv):
-    """用 venv 解释器以 argv 替换当前进程。成功则不返回;OSError 时打一行 stderr 后返回。
+def reexec_with_venv(venv_py: str, argv: list) -> None:
+    """Replace the current process with argv under the venv interpreter.
 
-    argv[0] 必须是 venv_py 本身(解释器占位符),argv[1] 是脚本路径——os.execv 把
-    argv 原样交给新进程,CPython 跳过 argv[0]、把 argv[1] 当脚本。
+    Does not return on success; on OSError prints one stderr line and returns.
+    argv[0] must be venv_py itself (the interpreter placeholder) and argv[1] the
+    script path: os.execv hands argv to the new process as-is, and CPython skips
+    argv[0] and treats argv[1] as the script.
     """
     try:
         os.execv(venv_py, argv)
@@ -134,8 +144,13 @@ def report(cfg):
             print(f"note: term #{len(kept) + 1} onward ({n_drop} word(s)) "
                   "is NOT fed to Whisper — delete low-value words to make room.")
     if estimated:
-        print("note: exact counts need the venv interpreter "
-              "(see README Installation)")
+        st = probe_status()
+        if os.path.realpath(sys.executable) == os.path.realpath(os.path.join(REPO_DIR, "venv", "bin", "python3")):
+            print(f"note: tokenizer unavailable under the venv interpreter ({st['reason']}); "
+                  "check venv packages / model snapshots")
+        else:
+            print("note: exact counts need the venv interpreter "
+                  "(see README Installation)")
 
 
 def cmd_add(cfg, words, path):
@@ -189,11 +204,11 @@ def main():
     except Exception as e:
         print(f"[manage_terms] tokenizer probe failed: {e}; treating as unavailable",
               file=sys.stderr)
-        probe_ok = False          # terms.py 契约上不抛,这里是纵深防御(spec §7)
+        probe_ok = False          # terms.py contract says no raises; defence in depth (spec §7)
     if should_reexec(probe_ok, venv_py, os.environ.get(REEXEC_ENV) == "1"):
         os.environ[REEXEC_ENV] = "1"
         reexec_with_venv(venv_py, [venv_py, os.path.realpath(__file__), *sys.argv[1:]])
-        os.environ.pop(REEXEC_ENV, None)      # exec 失败才会到这里;清掉免得后续判定误以为已重执行
+        os.environ.pop(REEXEC_ENV, None)      # only on exec failure; clear so later re-exec checks don't misfire
     if args.cmd in ("add", "remove"):
         try:
             cfg = load(args.path, strict=True)

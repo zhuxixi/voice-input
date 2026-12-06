@@ -49,7 +49,7 @@ class TestReport(unittest.TestCase):
 
 
 class TestReportWording(unittest.TestCase):
-    """A7/A8b/A10: 估算与精确两种模式下的措辞分层。"""
+    """A7/A8b/A10: wording layers for estimated vs exact modes."""
 
     WORDS = [f"w{i}" for i in range(40)]
 
@@ -71,6 +71,21 @@ class TestReportWording(unittest.TestCase):
         self.assertIn("exact counts need the venv interpreter (see README Installation)", out)
         self.assertIn("#27", out)
 
+    def test_estimated_under_venv_interpreter_points_at_packages(self):
+        cfg = {"terms": list(self.WORDS), "hotwords": None, "corrections": {}}
+        venv_py = os.path.join(mt.REPO_DIR, "venv", "bin", "python3")
+        with mock.patch.object(mt, "fill_terms",
+                               return_value=(self.WORDS[:26], 197, True)), \
+                mock.patch.object(mt, "probe_status",
+                                  return_value={"ok": False, "reason": "no tokenizer",
+                                                "path": None, "engine": "", "model": ""}), \
+                mock.patch.object(mt.sys, "executable", venv_py), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            mt.report(cfg)
+        text = out.getvalue()
+        self.assertIn("tokenizer unavailable under the venv interpreter", text)
+        self.assertNotIn("see README Installation", text)
+
     def test_a8b_exact_truncation_stays_hard_and_has_no_install_hint(self):
         out = self._report(26, 197, False)
         self.assertIn("is NOT fed to Whisper", out)
@@ -79,7 +94,8 @@ class TestReportWording(unittest.TestCase):
         self.assertNotIn("estimated", out)
 
     def test_a10_no_venv_exits_zero_with_install_hint(self):
-        """无 venv 时 main() 走估算路径,退出码 0,含 estimated 与 install 提示。"""
+        """Without a venv, main() takes the estimate path, exits 0, and prints
+        the estimated marker plus the install hint."""
         cfg = {"terms": list(self.WORDS), "hotwords": None, "corrections": {}}
         with contextlib.ExitStack() as stk:
             stk.enter_context(mock.patch.object(sys, "argv",
@@ -95,7 +111,7 @@ class TestReportWording(unittest.TestCase):
             out = stk.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
             stk.enter_context(mock.patch.dict(os.environ, {}, clear=False))
             os.environ.pop(mt.REEXEC_ENV, None)
-            mt.main()                       # 不抛 SystemExit
+            mt.main()                       # does not raise SystemExit
         ex.assert_not_called()
         self.assertIn("estimated", out.getvalue())
         self.assertIn("see README Installation", out.getvalue())
@@ -247,7 +263,7 @@ class TestShouldReexec(unittest.TestCase):
             exists = os.path.join(d, "python3")
             open(exists, "w").close()
             missing = os.path.join(d, "nope")
-            # 只有 (probe 失败, venv 存在, 未重执行过) 为 True
+            # True only for (probe failed, venv exists, not already re-exec'd)
             self.assertTrue(mt.should_reexec(False, exists, False))
             for probe_ok, venv, already in [
                 (True, exists, False), (False, missing, False), (False, exists, True),
@@ -256,6 +272,15 @@ class TestShouldReexec(unittest.TestCase):
             ]:
                 self.assertFalse(mt.should_reexec(probe_ok, venv, already),
                                  msg=(probe_ok, venv, already))
+
+    def test_no_reexec_when_already_under_venv_interpreter(self):
+        with tempfile.TemporaryDirectory() as d:
+            venv_py = os.path.join(d, "python3")
+            open(venv_py, "w").close()
+            with mock.patch.object(mt.sys, "executable", venv_py):
+                self.assertFalse(mt.should_reexec(False, venv_py, False))
+            with mock.patch.object(mt.sys, "executable", os.path.join(d, "other-python")):
+                self.assertTrue(mt.should_reexec(False, venv_py, False))
 
 
 class TestReexecWithVenv(unittest.TestCase):
@@ -273,12 +298,14 @@ class TestReexecWithVenv(unittest.TestCase):
 
 
 class TestMainReexec(unittest.TestCase):
-    """A4/A4b/A5/A6: main() 里的 reexec 接线（A10 在 TestReportWording）。全部 mock 掉探测、load、cmd_*、execv,
-    既不真探测也不碰用户 terms.json;--path 指向 tmp。
+    """A4/A4b/A5/A6: reexec wiring in main() (A10 lives in TestReportWording).
+    Probe, load, cmd_*, and execv are all mocked, so nothing probes for real and
+    the user's terms.json is never touched; --path points into tmp.
 
-    exec mock 在调用瞬间记录 REEXEC_ENV 快照: 真实 execv 成功即替换进程、不会返回,
-    mock 下 main() 会继续走完(reexec_with_venv 返回后清掉标记),所以
-    "子进程继承防递归标记"只能在调用瞬间断言。"""
+    The exec mock snapshots REEXEC_ENV at call time: a real execv replaces the
+    process and never returns, while under the mock main() runs to completion
+    (reexec_with_venv returns and clears the marker), so "the child inherits the
+    anti-recursion marker" can only be asserted at the moment of the call."""
 
     CFG = {"terms": ["zima"], "hotwords": None, "corrections": {}}
 
@@ -320,10 +347,10 @@ class TestMainReexec(unittest.TestCase):
         ex.assert_called_once()
         venv_py, argv = ex.call_args.args
         self.assertEqual(venv_py, os.path.join(mt.REPO_DIR, "venv", "bin", "python3"))
-        self.assertEqual(argv[0], venv_py)                            # 占位符
-        self.assertEqual(argv[1], os.path.realpath(mt.__file__))      # realpath,非 abspath
+        self.assertEqual(argv[0], venv_py)                            # placeholder
+        self.assertEqual(argv[1], os.path.realpath(mt.__file__))      # realpath, not abspath
         self.assertEqual(argv[2:], ["--path", "/tmp/x.json", "list"])
-        self.assertEqual(env, "1")                                    # 防递归标记(exec 瞬间)
+        self.assertEqual(env, "1")                                    # anti-recursion marker (at exec time)
         cmd_list.assert_called_once()
 
     def test_a4b_probe_raises_treated_as_failure(self):
@@ -343,8 +370,9 @@ class TestMainReexec(unittest.TestCase):
         cmd_list.assert_called_once()
 
     def test_adj2_execv_failure_clears_reexec_env(self):
-        """ADJ-2: execv 抛 OSError 时, main() 清掉 REEXEC_ENV(避免后续同进程判定
-        误以为已重执行),stderr 含 re-exec failed。"""
+        """ADJ-2: when execv raises OSError, main() clears REEXEC_ENV (so a later
+        check in the same process doesn't think we re-exec'd); stderr contains
+        re-exec failed."""
         with mock.patch.object(sys, "argv",
                                ["manage_terms", "--path", "/tmp/x.json", "list"]), \
                 mock.patch.object(mt.os.path, "isfile", return_value=True), \
