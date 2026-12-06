@@ -126,12 +126,16 @@ def report(cfg):
         if not st["ok"]:
             print(f"note: tokenizer unavailable ({st['reason']})")
     if len(kept) < len(words):
-        print(f"note: term #{len(kept) + 1} onward ({len(words) - len(kept)} word(s)) "
-              "is NOT fed to Whisper — delete low-value words to make room.")
-    if not estimated:
-        return
-    print("note: exact counts need the venv interpreter, e.g. "
-          "venv/bin/python3 contrib/manage_terms.py list")
+        n_drop = len(words) - len(kept)
+        if estimated:
+            print(f"note: by conservative estimate, term #{len(kept) + 1} onward "
+                  f"({n_drop} word(s)) MAY not fit")
+        else:
+            print(f"note: term #{len(kept) + 1} onward ({n_drop} word(s)) "
+                  "is NOT fed to Whisper — delete low-value words to make room.")
+    if estimated:
+        print("note: exact counts need the venv interpreter "
+              "(see README Installation)")
 
 
 def cmd_add(cfg, words, path):
@@ -182,7 +186,9 @@ def main():
     venv_py = os.path.join(REPO_DIR, "venv", "bin", "python3")
     try:
         probe_ok = probe_status()["ok"]
-    except Exception:
+    except Exception as e:
+        print(f"[manage_terms] tokenizer probe failed: {e}; treating as unavailable",
+              file=sys.stderr)
         probe_ok = False          # terms.py 契约上不抛,这里是纵深防御(spec §7)
     if should_reexec(probe_ok, venv_py, os.environ.get(REEXEC_ENV) == "1"):
         os.environ[REEXEC_ENV] = "1"

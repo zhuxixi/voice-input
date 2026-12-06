@@ -48,6 +48,59 @@ class TestReport(unittest.TestCase):
         self.assertIn("budget: (empty term list)", text)
 
 
+class TestReportWording(unittest.TestCase):
+    """A7/A8b/A10: 估算与精确两种模式下的措辞分层。"""
+
+    WORDS = [f"w{i}" for i in range(40)]
+
+    def _report(self, kept_n, tokens, estimated):
+        cfg = {"terms": list(self.WORDS), "hotwords": None, "corrections": {}}
+        kept = self.WORDS[:kept_n]
+        with mock.patch.object(mt, "fill_terms", return_value=(kept, tokens, estimated)), \
+                mock.patch.object(mt, "probe_status",
+                                  return_value={"ok": not estimated, "reason": "x",
+                                                "path": None, "engine": "", "model": ""}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            mt.report(cfg)
+        return out.getvalue()
+
+    def test_a7_estimated_truncation_is_soft(self):
+        out = self._report(26, 197, True)
+        self.assertNotIn("is NOT fed to Whisper", out)
+        self.assertIn("MAY not fit", out)
+        self.assertIn("exact counts need the venv interpreter (see README Installation)", out)
+        self.assertIn("#27", out)
+
+    def test_a8b_exact_truncation_stays_hard_and_has_no_install_hint(self):
+        out = self._report(26, 197, False)
+        self.assertIn("is NOT fed to Whisper", out)
+        self.assertNotIn("MAY not fit", out)
+        self.assertNotIn("see README Installation", out)
+        self.assertNotIn("estimated", out)
+
+    def test_a10_no_venv_exits_zero_with_install_hint(self):
+        """无 venv 时 main() 走估算路径,退出码 0,含 estimated 与 install 提示。"""
+        cfg = {"terms": list(self.WORDS), "hotwords": None, "corrections": {}}
+        with contextlib.ExitStack() as stk:
+            stk.enter_context(mock.patch.object(sys, "argv",
+                              ["manage_terms", "--path", "/tmp/x.json", "list"]))
+            stk.enter_context(mock.patch.object(mt.os.path, "isfile", return_value=False))
+            stk.enter_context(mock.patch.object(mt, "probe_status",
+                              return_value={"ok": False, "reason": "x", "path": None,
+                                            "engine": "", "model": ""}))
+            stk.enter_context(mock.patch.object(mt, "load", return_value=cfg))
+            stk.enter_context(mock.patch.object(mt, "fill_terms",
+                              return_value=(self.WORDS[:27], 198, True)))
+            ex = stk.enter_context(mock.patch("os.execv"))
+            out = stk.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
+            stk.enter_context(mock.patch.dict(os.environ, {}, clear=False))
+            os.environ.pop(mt.REEXEC_ENV, None)
+            mt.main()                       # 不抛 SystemExit
+        ex.assert_not_called()
+        self.assertIn("estimated", out.getvalue())
+        self.assertIn("see README Installation", out.getvalue())
+
+
 class TestAddRemove(unittest.TestCase):
     def _cfg(self):
         return {"terms": ["zima", "jfox"], "hotwords": None, "corrections": {}}
@@ -227,7 +280,6 @@ class TestMainReexec(unittest.TestCase):
     mock 下 main() 会继续走完(reexec_with_venv 返回后清掉标记),所以
     "子进程继承防递归标记"只能在调用瞬间断言。"""
 
-    VENV = "/fake/venv/bin/python3"
     CFG = {"terms": ["zima"], "hotwords": None, "corrections": {}}
 
     def _run(self, *, probe, reexec_env=None, isfile=True, probe_raises=False):
@@ -241,11 +293,9 @@ class TestMainReexec(unittest.TestCase):
                               ["manage_terms", "--path", "/tmp/x.json", "list"]),
             mock.patch.object(mt.os.path, "isfile", return_value=isfile),
             mock.patch.object(mt, "load", return_value=dict(self.CFG)),
-            mock.patch.object(mt, "cmd_list"),
             mock.patch.object(mt, "cmd_add"),
             mock.patch.object(mt, "cmd_remove"),
             mock.patch("sys.stdout", new_callable=io.StringIO),
-            mock.patch("sys.stderr", new_callable=io.StringIO),
         ]
         if probe_raises:
             patches.insert(0, mock.patch.object(mt, "probe_status", side_effect=Exception("boom")))
@@ -260,30 +310,37 @@ class TestMainReexec(unittest.TestCase):
             if reexec_env is None:
                 os.environ.pop(mt.REEXEC_ENV, None)
             ex = stk.enter_context(ex_patch)
+            cmd_list = stk.enter_context(mock.patch.object(mt, "cmd_list"))
+            err = stk.enter_context(mock.patch("sys.stderr", new_callable=io.StringIO))
             mt.main()
-            return ex, captured.get("env")
+            return ex, captured.get("env"), cmd_list, err
 
     def test_a4_probe_fails_venv_exists_reexecs(self):
-        ex, env = self._run(probe={"ok": False, "reason": "x"})
+        ex, env, cmd_list, _ = self._run(probe={"ok": False, "reason": "x"})
         ex.assert_called_once()
         venv_py, argv = ex.call_args.args
+        self.assertEqual(venv_py, os.path.join(mt.REPO_DIR, "venv", "bin", "python3"))
         self.assertEqual(argv[0], venv_py)                            # 占位符
         self.assertEqual(argv[1], os.path.realpath(mt.__file__))      # realpath,非 abspath
         self.assertEqual(argv[2:], ["--path", "/tmp/x.json", "list"])
         self.assertEqual(env, "1")                                    # 防递归标记(exec 瞬间)
+        cmd_list.assert_called_once()
 
     def test_a4b_probe_raises_treated_as_failure(self):
-        ex, env = self._run(probe=None, probe_raises=True)
+        ex, env, _, err = self._run(probe=None, probe_raises=True)
         ex.assert_called_once()
         self.assertEqual(env, "1")
+        self.assertIn("tokenizer probe failed", err.getvalue())
 
     def test_a5_reexec_env_set_no_reexec(self):
-        ex, _ = self._run(probe={"ok": False}, reexec_env="1")
+        ex, _, cmd_list, _ = self._run(probe={"ok": False}, reexec_env="1")
         ex.assert_not_called()
+        cmd_list.assert_called_once()
 
     def test_a6_probe_ok_no_reexec(self):
-        ex, _ = self._run(probe={"ok": True})
+        ex, _, cmd_list, _ = self._run(probe={"ok": True})
         ex.assert_not_called()
+        cmd_list.assert_called_once()
 
     def test_adj2_execv_failure_clears_reexec_env(self):
         """ADJ-2: execv 抛 OSError 时, main() 清掉 REEXEC_ENV(避免后续同进程判定
