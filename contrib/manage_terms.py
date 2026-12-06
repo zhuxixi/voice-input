@@ -26,6 +26,31 @@ class TermsFileError(RuntimeError):
     """terms.json exists but cannot be parsed; destructive commands must not proceed."""
 
 
+REEXEC_ENV = "VOICE_INPUT_MANAGE_TERMS_REEXEC"   # 子进程看到即不再尝试 re-exec
+
+
+def should_reexec(probe_ok, venv_py, already):
+    """是否应改用 venv 解释器重跑: 探测失败 + venv 存在 + 本进程不是重执行产物。
+
+    纯判定(os.path.isfile 是唯一 IO)。already=True 表示 REEXEC_ENV 已置位,
+    用来阻断 venv 里仍探测失败时的无限递归。
+    """
+    return (not probe_ok) and os.path.isfile(venv_py) and not already
+
+
+def reexec_with_venv(venv_py, argv):
+    """用 venv 解释器以 argv 替换当前进程。成功则不返回;OSError 时打一行 stderr 后返回。
+
+    argv[0] 必须是 venv_py 本身(解释器占位符),argv[1] 是脚本路径——os.execv 把
+    argv 原样交给新进程,CPython 跳过 argv[0]、把 argv[1] 当脚本。
+    """
+    try:
+        os.execv(venv_py, argv)
+    except OSError as e:
+        print(f"[manage_terms] re-exec failed: {e}; continuing with estimate",
+              file=sys.stderr)
+
+
 def _default_cfg():
     return {"terms": [], "hotwords": None, "corrections": {}}
 

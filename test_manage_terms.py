@@ -182,3 +182,36 @@ class TestDegradedLoad(unittest.TestCase):
                         mt.main()
             self.assertEqual(ctx.exception.code, 1)
             self.assertEqual(open(path, "rb").read(), before)
+
+
+class TestShouldReexec(unittest.TestCase):
+    def test_truth_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            exists = os.path.join(d, "python3")
+            open(exists, "w").close()
+            missing = os.path.join(d, "nope")
+            # 只有 (probe 失败, venv 存在, 未重执行过) 为 True
+            self.assertTrue(mt.should_reexec(False, exists, False))
+            for probe_ok, venv, already in [
+                (True, exists, False), (False, missing, False), (False, exists, True),
+                (True, missing, False), (True, exists, True), (False, missing, True),
+                (True, missing, True),
+            ]:
+                self.assertFalse(mt.should_reexec(probe_ok, venv, already),
+                                 msg=(probe_ok, venv, already))
+
+
+class TestReexecWithVenv(unittest.TestCase):
+    def test_execv_args_shape(self):
+        argv = ["/v/bin/python3", "/abs/manage_terms.py", "--path", "/p", "add", "x"]
+        with mock.patch("os.execv") as ex:
+            mt.reexec_with_venv("/v/bin/python3", argv)
+        ex.assert_called_once_with("/v/bin/python3", argv)
+        self.assertEqual(argv[0], "/v/bin/python3")        # 解释器占位符
+        self.assertEqual(argv[2:], ["--path", "/p", "add", "x"])  # 原样透传
+
+    def test_oserror_degrades_not_raises(self):
+        with mock.patch("os.execv", side_effect=OSError("no exec")):
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                mt.reexec_with_venv("/v/bin/python3", ["/v/bin/python3", "/x.py", "list"])
+        self.assertIn("re-exec failed", err.getvalue())
