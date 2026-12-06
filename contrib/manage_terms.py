@@ -33,10 +33,11 @@ def _default_cfg():
 def load(path, *, strict=False):
     """Read the config. Missing file -> empty config (first use creates it).
 
-    Bad JSON / non-dict top level is a degraded load: with strict=False (default,
-    for read-only callers) warn and return an empty config; with strict=True raise
-    TermsFileError naming the path and the reason, so add/remove can refuse to run
-    instead of overwriting a still-recoverable file with the default.
+    Bad JSON / non-dict top level / non-list terms is a degraded load: with
+    strict=False (default, for read-only callers) warn and return a usable config;
+    with strict=True raise TermsFileError naming the path and the reason, so
+    add/remove can refuse to run instead of overwriting a still-recoverable file
+    with the default.
     """
     try:
         with open(path, encoding="utf-8") as f:
@@ -58,6 +59,10 @@ def load(path, *, strict=False):
     cfg.setdefault("hotwords", None)
     cfg.setdefault("corrections", {})
     if not isinstance(cfg["terms"], list):
+        reason = f"terms is not a list: {type(cfg['terms']).__name__}"
+        if strict:
+            raise TermsFileError(f"{path}: {reason}")
+        print(f"[manage_terms] terms.json {reason}", file=sys.stderr)
         cfg["terms"] = []
     return cfg
 

@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import sys
 import tempfile
@@ -165,3 +166,19 @@ class TestDegradedLoad(unittest.TestCase):
             with self.assertRaises(mt.TermsFileError) as cm:
                 mt.load(path, strict=True)
             self.assertIn(path, str(cm.exception))
+
+    def test_strict_load_rejects_non_list_terms(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "terms.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"terms": "zima", "hotwords": None}, f)
+            before = open(path, "rb").read()
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(mt.TermsFileError):
+                    mt.load(path, strict=True)
+            with self.assertRaises(SystemExit) as ctx:
+                with mock.patch("sys.argv", ["manage_terms", "--path", path, "add", "x"]):
+                    with mock.patch("sys.stderr", new_callable=io.StringIO):
+                        mt.main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertEqual(open(path, "rb").read(), before)
