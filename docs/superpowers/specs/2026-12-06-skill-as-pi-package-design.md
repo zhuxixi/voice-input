@@ -101,7 +101,7 @@ frontmatter 解析是**最小实现**：取首个 `---` 与第二个 `---` 之�
 | A5 | frontmatter 满足 pi 加载规则 | 自动化（static，unittest） | `python3 -m unittest test_skill_package.TestSkillMarkdown.test_frontmatter_has_name_and_description -v` | 通过。pi 1.8.0 规则（`skills.js` L231–L244）：缺/空 `description` 不加载；缺 `name` 回退父目录名仍加载——测试钉 `name` 与目录名一致是 portable 约定，不是加载前提 | PR 内 |
 | A6 | README 中英两份同步 | 自动化（static，rg） | 下方代码块的两条 `rg` 命令（在仓库根执行） | 每份 README 至少命中表行与命令行各 1 次；模块计数两份均为 14 | PR 内 |
 | U1 | 旧路径下线 | 用户实测 | 部署侧 §8 步 1–3 | `chezmoi managed` 不含 `voice-input-terms`；`test ! -e ~/.agents/skills/voice-input-terms`；`chezmoi status` 不再列出该路径 | 部署侧 |
-| U2 | 端到端 | 用户实测 | 部署侧 §8 步 7 | 新 session 说「把 zzqk 加到词表」：agent 读的是仓库 SKILL.md、执行 `python3 /home/elling/work/git-repo/voice-input/contrib/manage_terms.py add zzqk` 成功、输出含 `exact`；随后 `remove zzqk` 复原 | 部署侧 |
+| U2 | 端到端 | 用户实测 | 部署侧 §8 步 7 | 先 `list` 确认哨兵词 `zzqk` **不在**表中（在则换一个不在表中的哨兵，下文同）；新 session 说「把 zzqk 加到词表」：agent 读的是仓库 SKILL.md、执行 `python3 /home/elling/work/git-repo/voice-input/contrib/manage_terms.py add zzqk` 成功、输出含 `exact` 且**未被当作重复跳过**；随后 `remove zzqk` 复原（只删本次 add 真正加入的词） | 部署侧 |
 
 A6 的两条命令（原样可执行）：
 
@@ -169,7 +169,7 @@ jq '.packages | index("../../work/git-repo/voice-input")' /home/elling/.pi/agent
 
 **步 6 · 重启 pi，验 A2**：新开 session（cwd 任意），按 A2 通过标准核对：`<location>` 指向仓库路径；无 `"voice-input-terms" collision` 行；`/skill:voice-input-terms` 可用。
 
-**步 7 · 验 U2**：同一新 session 里说「把 zzqk 加到词表」，按 U2 通过标准核对，随后 `remove zzqk` 复原。
+**步 7 · 验 U2**：先 `python3 /home/elling/work/git-repo/voice-input/contrib/manage_terms.py list` 确认哨兵词 `zzqk` 不在表中（在则换哨兵）。同一新 session 里说「把 zzqk 加到词表」，按 U2 通过标准核对；随后 `remove zzqk` 复原——仅当本次 `add` 真正加入了它（未被报告为重复跳过）时才 remove，避免删掉本就存在的词。
 
 **步 8 · 笔记更正**：`jfox edit` 追加到 `202609191709390940`（「skill 路径已于 #56 部署日 forget，源仓 commit <步 4 哈希>」）与 `202612062111055244`（「当前现状」段：voice-input-terms 已改走 package）。两个 ID 已核实可达（实体文件在 `~/.zettelkasten/default/notes/permanent/`）。验证：`jfox show <id>` 可见新段。
 

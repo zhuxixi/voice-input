@@ -392,7 +392,7 @@ Run: `cd /home/elling/work/git-repo/voice-input && rg -n 'test_skill_package' RE
 
 - [ ] **Step 4: A2** — start a new pi session (any cwd). Record: the `voice-input-terms` entry's `<location>` equals `/home/elling/work/git-repo/voice-input/skills/voice-input-terms/SKILL.md`; `/skill:voice-input-terms` is accepted; startup diagnostics contain **no** `"voice-input-terms" collision` line.
 
-- [ ] **Step 5: U2** — in that session say「把 zzqk 加到词表」. Record: the agent read the repo SKILL.md, ran `python3 /home/elling/work/git-repo/voice-input/contrib/manage_terms.py add zzqk`, output contains `exact`; then `remove zzqk` to restore and confirm `list` no longer shows it.
+- [ ] **Step 5: U2** — preflight: run `python3 /home/elling/work/git-repo/voice-input/contrib/manage_terms.py list` and confirm the sentinel `zzqk` is **absent** (if present, pick another absent sentinel and use it below). In that session say「把 zzqk 加到词表」. Record: the agent read the repo SKILL.md, ran `python3 /home/elling/work/git-repo/voice-input/contrib/manage_terms.py add zzqk`, output contains `exact` and the term was actually added (not reported as a skipped duplicate); then `remove zzqk` to restore — only because this run added it — and confirm `list` no longer shows it.
 
 - [ ] **Step 6: Deployment step 8** — append the deployment record to JFox notes `202609191709390940` and `202612062111055244` (`jfox edit --content-file`), verify with `jfox show`.
 
