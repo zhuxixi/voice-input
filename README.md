@@ -387,6 +387,7 @@ Use `arecord -l` only to troubleshoot raw devices, not to pick the capture devic
 | `test-mic.sh` | Microphone test |
 | `download-model.sh` / `download-model.py` | Model download (hf-mirror.com mirror + DoH DNS workaround for polluted DNS) |
 | `package.json` | pi skills package manifest: `pi.skills` points at `./skills`, so pi loads the in-repo skills (#56) |
+| `skills/voice-input-terms/SKILL.md` | pi skill for maintaining the hotword term list through `contrib/manage_terms.py` (#56) |
 | `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` / `test_skill_package.py` | Unit tests (stdlib `unittest`; 14 modules) |
 | `bench/` | NPU/CPU transcription benchmark + hold-latency benchmark and archived results (`npu-bench.py` #17, `hold-latency.py` #25) |
 | `docs/` | Design documents (mostly Chinese; the newer `superpowers/` plans are English) |

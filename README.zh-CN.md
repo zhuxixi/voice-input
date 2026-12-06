@@ -299,6 +299,7 @@ pactl set-default-source <源名>   # 或：wpctl set-default <id>
 | `test-mic.sh` | 麦克风测试 |
 | `download-model.sh` / `download-model.py` | 模型下载（hf-mirror.com 镜像 + DoH DNS 修复，绕过 DNS 污染） |
 | `package.json` | pi skills 包清单：`pi.skills` 指向 `./skills`，pi 由此加载仓内 skill（#56） |
+| `skills/voice-input-terms/SKILL.md` | 维护热词词表的 pi skill，经 `contrib/manage_terms.py` 操作（#56） |
 | `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` / `test_skill_package.py` | 单元测试（标准库 unittest，共 14 个模块） |
 | `bench/` | NPU/CPU 转写基准 + hold 延迟基准与结果留档（`npu-bench.py` #17、`hold-latency.py` #25） |
 | `docs/` | 设计文档（以中文为主；较新的 `superpowers/` 计划为英文） |

@@ -66,5 +66,59 @@ class TestReadmeSync(unittest.TestCase):
             self.assertRegex(text, r"14 modules|14 个模块", path)
 
 
+class TestSkillMarkdown(unittest.TestCase):
+    def test_frontmatter_has_name_and_description(self):
+        fm = _frontmatter(_read(SKILL_MD))
+        self.assertTrue(fm, "SKILL.md has no '---' frontmatter block")
+        # Optional YAML quotes around the name are valid for pi; accept them.
+        self.assertRegex(fm, r"""(?m)^name:[ \t]*["']?voice-input-terms["']?[ \t]*$""")
+        m = re.search(r"(?m)^description:[ \t]*(.*)$", fm)
+        self.assertIsNotNone(m, "frontmatter has no 'description'")
+        value = m.group(1).strip()
+        if value in ("|", "|-", "|+", ">", ">-", ">+"):
+            self.assertTrue(fm[m.end():].strip(), "description block scalar is empty")
+        else:
+            self.assertTrue(value, "description is empty")
+
+    def test_no_stale_word_cap_phrases(self):
+        text = _read(SKILL_MD).lower()
+        for stale in STALE_PHRASES:
+            self.assertNotIn(stale, text)
+
+    def test_mentions_corrections(self):
+        self.assertIn("corrections", _read(SKILL_MD))
+
+    def test_no_legacy_skill_path(self):
+        self.assertNotIn("agents/skills/voice-input-terms", _read(SKILL_MD))
+
+    def test_no_machine_absolute_paths(self):
+        text = _read(SKILL_MD)
+        for prefix in ("/home/", "/Users/", "/root/"):
+            self.assertNotIn(prefix, text)
+
+    def test_script_path_resolves(self):
+        self.assertIn("../../contrib/manage_terms.py", _read(SKILL_MD))
+        script = os.path.normpath(os.path.join(SKILL_DIR, "..", "..", "contrib", "manage_terms.py"))
+        self.assertTrue(os.path.isfile(script), script)
+
+    def test_no_bom_or_crlf(self):
+        with open(SKILL_MD, "rb") as f:
+            raw = f.read()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "SKILL.md starts with a UTF-8 BOM")
+        self.assertNotIn(b"\r\n", raw, "SKILL.md contains CRLF line endings")
+
+
+class TestSkillsTree(unittest.TestCase):
+    def test_no_backup_files_under_skills(self):
+        self.assertTrue(os.path.isdir(SKILLS_ROOT), SKILLS_ROOT)
+        for dirpath, _dirnames, filenames in os.walk(SKILLS_ROOT):
+            for name in filenames:
+                lowered = name.lower()
+                self.assertFalse(
+                    lowered.endswith((".bak", ".orig", ".swp")) or ".bak-" in lowered,
+                    os.path.join(dirpath, name),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
