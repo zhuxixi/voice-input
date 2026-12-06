@@ -2,6 +2,7 @@ Drafted: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T14:55:00+08:00 — 处置 round 1 的 2 真缺口 + 6 细化
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T15:38:00+08:00 — 处置 round 2 的 1 真缺口 + 5 细化
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T15:52:00+08:00 — 处置 round 3 的 3 细化（收敛轮）
+Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-06T19:30:00+08:00 — 同步 CR round 1/2 的实现变更：`_under_venv`（sys.prefix）、venv 专属提示、父进程已在 venv 下的边界行
 
 # #52 设计：manage_terms 自愈切 venv + 估算措辞分层
 
@@ -42,8 +43,16 @@ Issue: https://github.com/zhuxixi/voice-input/issues/52
 ```python
 REEXEC_ENV = "VOICE_INPUT_MANAGE_TERMS_REEXEC"   # 防递归标记
 
+VENV_PY = os.path.join(REPO_DIR, "venv", "bin", "python3")   # 模块常量，main()/report()/_under_venv 共用
+
+def _under_venv(venv_py: str = VENV_PY) -> bool:
+    """本进程是否运行在 venv_py 所属的 venv 内：比较 sys.prefix 与 venv 根目录。
+    不能比较可执行文件路径——标准 `python3 -m venv` 下 bin/python3 是指向系统解释器的
+    符号链接，realpath 会把两边塌缩成同一个二进制，系统解释器下也会误判为「在 venv 内」
+    （CR round 2 前的 scoped 复审以此 BLOCK）。sys.prefix 在 venv 内即 venv 根，与链接拓扑无关。"""
+
 def should_reexec(probe_ok: bool, venv_py: str, already: bool) -> bool:
-    """纯判定：探测失败 + venv 解释器存在 + 本进程不是重执行产物 → True。"""
+    """纯判定：探测失败 + venv 解释器存在 + 本进程不是重执行产物 + 本进程不在该 venv 内 → True。"""
 
 def reexec_with_venv(venv_py: str, argv: list) -> None:
     """用 venv 解释器以同一 argv 替换当前进程（不返回）。"""
@@ -120,7 +129,7 @@ def main():
 
 | 单元 | 类型 | 依赖 | 测试方式 |
 |---|---|---|---|
-| `should_reexec(probe_ok, venv_py, already)` | 纯函数（`os.path.isfile` 是唯一 IO） | 无 | 直接断言三条件组合；`venv_py` 用 tmp 文件存在/不存在 |
+| `should_reexec(probe_ok, venv_py, already)` | 纯函数（`os.path.isfile` / `sys.prefix` 是唯一 IO） | 无 | 断言四条件组合；`venv_py` 用 tmp 文件存在/不存在；`sys.prefix` mock 为 `/usr`（非 venv）或 venv 根（venv 内）。**含标准布局回归**：tmp 下造 `venv/bin/python3 -> sys.executable`，`sys.prefix=/usr` 时仍为 True |
 | `reexec_with_venv(venv_py, argv)` | 副作用（exec） | `os.execv` | `mock.patch("os.execv")` 断言调用一次、参数形态；`OSError` 时断言 stderr 一行且不抛 |
 | `main()` 接线 | 集成 | `probe_status` / `should_reexec` / `reexec_with_venv` | mock 三者，**并 mock 掉 exec 之后的下行链路**（`cmd_*` 分发或 `load`+`report`）：探测失败 + venv 存在 → 调了 reexec；`REEXEC_ENV=1` → 不调；探测成功 → 不调。否则被 mock 的 `execv` 返回后进程未替换，`main()` 会真跑 `load`/`cmd_*`/`report()`——真探测、真读写用户 `terms.json`（round 1 R1-D2） |
 | `report()` estimated 分支 | 纯函数（打印） | `fill_terms` / `probe_status` 注入 | mock 返回 `(kept<words, tokens, True)` → 无 `is NOT fed`、含 `MAY`；exact 分支守护既有测试 |
@@ -131,7 +140,7 @@ def main():
 
 | ID | 功能点 | 验收方式 | 具体验证 | 通过标准 |
 |----|--------|----------|----------|----------|
-| A1 | `should_reexec` 三条件 | 自动化（unit） | `python3 -m unittest test_manage_terms.TestShouldReexec` | `(False, exists, False)`→True；其余 7 种组合→False |
+| A1 | `should_reexec` 四条件 | 自动化（unit） | `python3 -m unittest test_manage_terms.TestShouldReexec` | `(False, exists, False)`→True；其余 7 种组合→False；**venv/bin/python3 为指向系统解释器的符号链接且 `sys.prefix=/usr` 时 →True**（realpath 塌缩回归）；`sys.prefix` 为 venv 根时 →False |
 | A2 | 重执行调用形态 | 自动化（unit） | `mock.patch("os.execv")` 调 `reexec_with_venv("/v/bin/python3", ["/v/bin/python3", "/abs/manage_terms.py", "--path", "/p", "add", "x"])` | `execv` 调一次；`args[0] == "/v/bin/python3"`（解释器占位符）；`args[1] == "/abs/manage_terms.py"`；`args[2:] == ["--path", "/p", "add", "x"]`（原样透传） |
 | A3 | exec 失败降级 | 自动化（unit） | `execv` mock 抛 `OSError` | stderr 含 `re-exec failed`；函数返回不抛 |
 | A4 | `main()` 接线：会触发 | 自动化（unit） | mock `probe_status→{"ok":False}`, `os.path.isfile→True`, `os.execv`, `cmd_add`/`cmd_list`/`cmd_remove`，**以及 `load`**（返回构造好的 cfg；否则 `load(DEFAULT_TERMS_PATH)` 仍会真读用户词表）；`sys.argv` 带 `--path /tmp/x.json list` | `execv` 被调一次，且 `args[0]==venv_py`、`args[1]==os.path.realpath(mt.__file__)`、`args[2:]==sys.argv[1:]`（占位符在 main() 调用点闭环，不只 A2 的透传层）；`REEXEC_ENV` 在 `os.environ` 中为 `"1"`；被 mock 的 `cmd_list` 被调一次 |
@@ -157,7 +166,8 @@ def main():
 | `--path` 指向临时文件 | 原样透传，子进程操作同一路径 |
 | `probe_status()` 自身抛异常 | `should_reexec` 的调用方 `try/except`，异常视为 `ok=False` |
 | `__file__` 是相对路径 / 符号链接 | `realpath` 归一并解析链接，与 `REPO_DIR` 推导同一依据；子进程跑的是仓库文件而非链接 |
-| 子进程 venv 存在但 `tokenizers` 包缺失 | `REEXEC_ENV=1` 阻止再次 exec；走估算 + 软措辞 + install 提示 |
+| 子进程 venv 存在但 `tokenizers` 包缺失 | `REEXEC_ENV=1` 阻止再次 exec；走估算 + 软措辞 + **venv 专属提示**（`tokenizer unavailable under the venv interpreter (<reason>); check venv packages / model snapshots`） |
+| **父进程已是 venv 解释器**（用户直接 `venv/bin/python3` 调用）且探测失败 | `_under_venv()` 为 True → 不 re-exec（省一次 exec + 二次探测）；走估算 + 软措辞 + venv 专属提示（非 install 提示——venv 已在用，install 指向错误） |
 
 ## 8. 风险与保证边界
 
