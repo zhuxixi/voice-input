@@ -298,7 +298,9 @@ pactl set-default-source <源名>   # 或：wpctl set-default <id>
 | `voice_hold.py` / `contrib/voice-hold.service` | Wayland 按住说话守护（evdev 监听 + GTK 指示浮层）及其 systemd user 单元（#18） |
 | `test-mic.sh` | 麦克风测试 |
 | `download-model.sh` / `download-model.py` | 模型下载（hf-mirror.com 镜像 + DoH DNS 修复，绕过 DNS 污染） |
-| `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` | 单元测试（标准库 unittest，共 13 个模块） |
+| `package.json` | pi skills 包清单：`pi.skills` 指向 `./skills`，pi 由此加载仓内 skill（#56） |
+| `skills/voice-input-terms/SKILL.md` | 维护热词词表的 pi skill，经 `contrib/manage_terms.py` 操作（#56） |
+| `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` / `test_skill_package.py` | 单元测试（标准库 unittest，共 14 个模块） |
 | `bench/` | NPU/CPU 转写基准 + hold 延迟基准与结果留档（`npu-bench.py` #17、`hold-latency.py` #25） |
 | `docs/` | 设计文档（以中文为主；较新的 `superpowers/` 计划为英文） |
 
@@ -374,7 +376,7 @@ worker 挂死会在 `VOICE_INPUT_TRANSCRIBE_TIMEOUT` 被杀并在下一次听写
 ## 测试
 
 ```bash
-python3 -m unittest test_terms test_manage_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard -v
+python3 -m unittest test_terms test_manage_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard test_skill_package -v
 venv/bin/python3 -m unittest test_engine -v   # 引擎/CUDA 契约（需要进程内有 numpy）
 venv/bin/python3 -m unittest test_vad_trim -v   # VAD 用例（TestSpeechSpans / TestEndToEnd）
 ```

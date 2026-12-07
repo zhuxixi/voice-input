@@ -1,0 +1,9 @@
+{
+  "name": "voice-input-pi-skills",
+  "version": "0.1.0",
+  "private": true,
+  "description": "voice-input pi skills package: hotword term list management (voice-input-terms)",
+  "pi": {
+    "skills": ["./skills"]
+  }
+}
