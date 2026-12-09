@@ -1,5 +1,7 @@
 """#59: active hotword refresh — window, fingerprint, prompt, parsing, budget, atomic write, orchestration, CLI."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -103,3 +105,75 @@ class TestFingerprint(_Tmp):
         with open(p, "w", encoding="utf-8") as f:
             json.dump({"a": 1}, f)
         self.assertEqual(at.read_json(p), {"a": 1})
+
+
+POOL = ["zima", "jfox", "WezTerm", "plannotator", "DeepSeek"]
+RECORDS = [{"ts": "2026-12-09T11:00:00", "raw": "我用 WizTerm 打开", "final": "我用 WizTerm 打开"}]
+
+
+class TestBuildMessages(_Tmp):
+    def test_system_has_json_word_and_ranked_format(self):  # A6b
+        msgs = at.build_messages(POOL, ["zima"], RECORDS)
+        self.assertEqual([m["role"] for m in msgs], ["system", "user"])
+        self.assertIn("json", msgs[0]["content"])
+        self.assertIn('{"ranked": ["词1", "词2", "..."]}', msgs[0]["content"])
+
+    def test_user_content_is_json_with_three_keys_and_record_count(self):
+        msgs = at.build_messages(POOL, ["zima"], RECORDS * 3)
+        user = json.loads(msgs[1]["content"])
+        self.assertEqual(list(user), ["总池", "固定词", "转写"])
+        self.assertEqual(user["总池"], POOL)
+        self.assertEqual(user["固定词"], ["zima"])
+        self.assertEqual(len(user["转写"]), 3)
+        self.assertEqual(set(user["转写"][0]), {"raw", "final"})
+
+
+class TestParseRanked(unittest.TestCase):
+    def test_valid_maps_casefold_to_pool_spelling_and_dedupes(self):  # Review Focus 3
+        content = json.dumps({"ranked": [" wezterm ", "WezTerm", "not-in-pool", "JFOX", "jfox", 42, None]})
+        self.assertEqual(at.parse_ranked(content, POOL + ["jfox"]), ["WezTerm", "jfox"])
+
+    def test_blank_or_non_json_is_none(self):
+        self.assertIsNone(at.parse_ranked("", POOL))
+        self.assertIsNone(at.parse_ranked("   ", POOL))
+        self.assertIsNone(at.parse_ranked("not json", POOL))
+        self.assertIsNone(at.parse_ranked(None, POOL))
+
+    def test_wrong_shape_is_none(self):
+        for content in ('{"ranked": "zima"}', '{"other": ["zima"]}', '["zima"]', 'null'):
+            with self.subTest(content=content):
+                self.assertIsNone(at.parse_ranked(content, POOL))
+
+    def test_all_unknown_gives_empty_list(self):
+        self.assertEqual(at.parse_ranked('{"ranked": ["x", "y"]}', POOL), [])
+
+
+class TestSelectTerms(unittest.TestCase):
+    @staticmethod
+    def counter(kept):
+        """Fake token counter: budget allows exactly `kept` words (mirrors fill_terms' first-word rule)."""
+        def count(prompt):
+            words = prompt.count("、") + 1
+            return 200 if words <= kept else 201
+        return count
+
+    def test_pinned_first_even_if_ranked_omits_or_demotes_them(self):
+        kept, _tokens, _est = at.select_terms(POOL, ["DeepSeek", "zima"], ["WezTerm", "plannotator", "DeepSeek"],
+                                              token_count=self.counter(10))
+        self.assertEqual(kept, ["DeepSeek", "zima", "WezTerm", "plannotator", "jfox"])
+
+    def test_truncation_hits_tail_not_pinned(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            kept, _tokens, _est = at.select_terms(POOL, ["zima"], ["plannotator", "WezTerm"], token_count=self.counter(3))
+        self.assertEqual(kept, ["zima", "plannotator", "WezTerm"])
+
+    def test_pinned_overflow_truncates_tail_pinned_and_returns_them_missing(self):  # Review Focus 4
+        with contextlib.redirect_stderr(io.StringIO()):
+            kept, _tokens, _est = at.select_terms(POOL, ["zima", "jfox", "WezTerm"], [], token_count=self.counter(2))
+        self.assertEqual(kept, ["zima", "jfox"])
+
+    def test_estimated_flag_passes_through(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            kept, tokens, est = at.select_terms(POOL, [], ["zima"], token_count=lambda p: None)
+        self.assertEqual(kept[0], "zima")
+        self.assertTrue(est)

@@ -13,6 +13,7 @@ import json
 from datetime import datetime, timedelta
 
 import terms
+from terms import _token_count, fill_terms
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-flash"
@@ -101,3 +102,56 @@ def read_json(path: str) -> dict | None:
     except Exception:
         return None
     return obj if isinstance(obj, dict) else None
+
+
+SYSTEM_PROMPT = (
+    "你是语音输入热词表的排序助手。用户会给出一个\"总池\"（人工审核过的专有名词）、\"固定词\"（必须优先保留的子集）"
+    "和最近 24 小时的转写记录（每条含 raw=识别器原始输出、final=纠错后的上屏文本）。\n"
+    "任务：从总池里挑出接下来听写最可能用到的词，按\"最可能用到\"从高到低排序。规则：\n"
+    "1. 只能输出总池里存在的词，逐字照抄，不得改写、翻译或新增；\n"
+    "2. 若某条 raw 里的词看起来是总池某个词的误识别（例如 WezTerm 被识别成 Wattsterm），把对应的总池词排到前面；\n"
+    "3. 固定词一定会被保留，你可以把它们放在最前，也可以省略；\n"
+    "4. 尽量多排，不需要控制数量，系统会按预算截断。\n"
+    "只输出 json，格式：{\"ranked\": [\"词1\", \"词2\", \"...\"]}"
+)
+
+
+def build_messages(pool, pinned, records) -> list:
+    user = json.dumps({"总池": list(pool), "固定词": list(pinned),
+                       "转写": [{"raw": r.get("raw", ""), "final": r.get("final", "")} for r in records]},
+                      ensure_ascii=False)
+    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
+
+
+def parse_ranked(content, pool):
+    """Model answer -> pool-canonical term list (deduped, model order), None when unusable, [] when
+    every item was outside the pool. Pool membership is casefold; output keeps the pool's spelling."""
+    if not isinstance(content, str) or not content.strip():
+        return None
+    try:
+        obj = json.loads(content)
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("ranked"), list):
+        return None
+    by_cf = {t.casefold(): t for t in pool}
+    seen, out = set(), []
+    for item in obj["ranked"]:
+        if not isinstance(item, str):
+            continue
+        key = item.strip().casefold()
+        if key in by_cf and key not in seen:
+            seen.add(key)
+            out.append(by_cf[key])
+    return out
+
+
+def select_terms(pool, pinned, ranked, token_count=_token_count):
+    """Order = pinned (config order) + ranked non-pinned (model order) + rest of pool, then fill_terms.
+    Pinned overflow: fill_terms keeps only the first word unconditionally, so tail pinned words can be
+    truncated — the caller detects that by comparing `kept` with `pinned`."""
+    pinned_cf = {p.casefold() for p in pinned}
+    ordered = list(pinned) + [r for r in ranked if r.casefold() not in pinned_cf]
+    chosen_cf = {t.casefold() for t in ordered}
+    ordered += [p for p in pool if p.casefold() not in chosen_cf]
+    return fill_terms(ordered, token_count)
