@@ -165,6 +165,30 @@ class TestSnapshotResolution(unittest.TestCase):
             self.assertIn("openvino_encoder_model.xml", message)
             self.assertIn(f"delete or fix {ref}", message)
 
+    @unittest.skipUnless(os.geteuid() != 0 and hasattr(os, "geteuid"),
+                         "permission bits are not enforced for root")
+    def test_unreadable_refs_dir_fails_instead_of_scanning_snapshots(self):
+        # os.path.lexists() also answers False when the lookup itself fails
+        # (e.g. refs/ without search permission): that must not be mistaken
+        # for "no ref", otherwise an older snapshot gets loaded silently.
+        with tempfile.TemporaryDirectory() as td:
+            snapshots = Path(td) / "snapshots"
+            self._make_snapshot(snapshots, "a" * 40)
+            ref = snapshots.parent / "refs" / "main"
+            ref.parent.mkdir(parents=True)
+            ref.write_text("b" * 40, encoding="ascii")
+            os.chmod(ref.parent, 0o000)
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    npu_engine.resolve_model_path("small-int8-ov", base=str(snapshots))
+            finally:
+                os.chmod(ref.parent, 0o755)
+            message = str(ctx.exception)
+            self.assertIn(str(ref), message)
+            self.assertIn("OpenVINO/whisper-small-int8-ov", message)
+            self.assertIn("openvino_encoder_model.xml", message)
+            self.assertIn(f"delete or fix {ref}", message)
+
     def test_empty_ref_fails_instead_of_scanning_snapshots(self):
         with tempfile.TemporaryDirectory() as td:
             snapshots = Path(td) / "snapshots"
@@ -240,6 +264,21 @@ class TestSnapshotResolution(unittest.TestCase):
                 message,
             )
             self.assertNotIn("huggingface-cli", message)
+
+    def test_fallback_download_hint_shell_quotes_a_cache_root_with_spaces(self):
+        # The hint is meant to be pasted into a shell: an unquoted cache root
+        # with spaces would split into several arguments for --cache-dir.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "Model Cache"
+            root.mkdir()
+            with self.assertRaises(RuntimeError) as ctx:
+                npu_engine.resolve_model_path(
+                    "small-int8-ov", env={"HOME": td, "HF_HUB_CACHE": str(root)})
+        import shlex
+        expected = ("--cache-dir " + shlex.quote(str(root)))
+        self.assertIn(expected, str(ctx.exception))
+        # A root without spaces must stay unquoted (readable hint, same argv).
+        self.assertNotIn("'", npu_engine._download_hints("a", "o/r", Path("/plain/root")))
 
     def test_unknown_alias_lists_supported_aliases(self):
         with self.assertRaises(ValueError) as ctx:

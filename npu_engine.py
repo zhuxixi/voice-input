@@ -9,6 +9,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 import re
+import shlex
 import sys
 from types import MappingProxyType, SimpleNamespace
 
@@ -89,9 +90,32 @@ def model_snapshots_base(alias: str, env: Mapping[str, str]) -> Path:
 
 
 def _download_hints(alias: str, repo: str, root: Path) -> str:
+    # The hint is pasted into a shell: quote the cache root so a path with
+    # spaces stays a single --cache-dir argument (plain paths stay unquoted).
     return (f"./download-npu-model.sh {alias} or "
             f"HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download {repo} "
-            f"--cache-dir {root}")
+            f"--cache-dir {shlex.quote(str(root))}")
+
+
+def _ref_state(ref: Path, alias: str, repo: str) -> bool:
+    """True when the refs/main entry exists (even as a dangling symlink).
+
+    Only a genuinely missing entry returns False. A failed lookup (for
+    example refs/ without search permission) raises instead of being
+    mistaken for "no ref", because falling through to the snapshot scan
+    would silently load an older revision.
+    """
+    try:
+        os.lstat(ref)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RuntimeError(
+            f"Whisper model {alias!r} ({repo}) has an unreadable ref {ref}; "
+            f"expected a 40-hex revision with {_ENCODER}; "
+            f"delete or fix {ref}: {exc}"
+        ) from exc
+    return True
 
 
 def resolve_model_path(alias: str, *, base: str | None = None,
@@ -109,7 +133,7 @@ def resolve_model_path(alias: str, *, base: str | None = None,
 
     ref = snapshots.parent / "refs" / "main"
     revision = None
-    if os.path.lexists(ref):
+    if _ref_state(ref, alias, repo):
         try:
             revision = ref.read_text(encoding="ascii").strip()
         except (OSError, UnicodeError) as exc:
