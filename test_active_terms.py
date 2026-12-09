@@ -41,6 +41,14 @@ class TestWindow(_Tmp):
         got = at.load_archive_window(p, self.NOW)
         self.assertEqual([r["raw"] for r in got], ["edge", "mid", "late"])
 
+    def test_space_separated_ts_sorts_chronologically(self):
+        p = self._index([_rec("2026-12-09 11:00:00", "late"),
+                         _rec("2026-12-09T10:30:00", "early")])
+        got = at.load_archive_window(p, self.NOW)
+        self.assertEqual([r["raw"] for r in got], ["early", "late"])
+        got = at.load_archive_window(p, self.NOW, max_records=1)
+        self.assertEqual([r["raw"] for r in got], ["late"])
+
     def test_malformed_and_tz_aware_lines_are_skipped(self):  # Review Focus 2
         p = self._index([_rec("2026-12-09T11:00:00+08:00"), _rec("garbage"),
                          _rec("2026-12-09T11:30:00", "ok")])
@@ -72,6 +80,7 @@ class TestFingerprint(_Tmp):
         self.assertNotEqual(fp, at.fingerprint(a + [_rec("2026-12-09T11:30:00", "y")], ["zima", "jfox"], model="m", base_url="https://x"))
         self.assertNotEqual(fp, at.fingerprint(a, ["zima"], model="m", base_url="https://x"))
         self.assertNotEqual(fp, at.fingerprint(a, ["zima", "jfox"], model="m2", base_url="https://x"))
+        self.assertNotEqual(fp, at.fingerprint(a, ["zima", "jfox"], model="m", base_url="https://y"))
 
     def test_extra_record_fields_do_not_change_fingerprint(self):
         fp1 = at.fingerprint([_rec("2026-12-09T11:00:00", "x")], ["z"], model="m", base_url="u")

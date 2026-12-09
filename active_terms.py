@@ -33,35 +33,46 @@ class RefreshError(RuntimeError):
     `http <status>` / `timeout` / `network error` / `bad response json` / `bad response shape`."""
 
 
-def load_archive_window(index_path, now, hours=WINDOW_HOURS, max_records=MAX_WINDOW_RECORDS) -> list:
+def load_archive_window(
+    index_path: str,
+    now: datetime,
+    hours: int = WINDOW_HOURS,
+    max_records: int = MAX_WINDOW_RECORDS,
+) -> list[dict]:
     """Records with `now - ts <= hours` (ts is naive local, see archive.py), ascending by ts,
     only the latest `max_records`, each reduced to {"ts","raw","final"}. Unreadable file -> []."""
+    cutoff = now - timedelta(hours=hours)
+    records = []
     try:
         with open(index_path, encoding="utf-8") as f:
-            lines = f.readlines()
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    ts = datetime.fromisoformat(str(rec["ts"]))
+                    if ts.tzinfo is not None:
+                        continue
+                    if ts < cutoff:
+                        continue
+                except Exception:
+                    continue
+                projected = {
+                    "ts": str(rec["ts"]),
+                    "raw": str(rec.get("raw", "")),
+                    "final": str(rec.get("final", "")),
+                }
+                records.append((ts, projected))
     except Exception:
         return []
-    cutoff = now - timedelta(hours=hours)
-    out = []
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-            ts = datetime.fromisoformat(str(rec["ts"]))
-            if ts.tzinfo is not None:
-                continue
-            if ts < cutoff:
-                continue
-        except Exception:
-            continue
-        out.append({"ts": str(rec["ts"]), "raw": str(rec.get("raw", "")), "final": str(rec.get("final", ""))})
-    out.sort(key=lambda r: r["ts"])
-    return out[-max_records:] if max_records > 0 else []
+    records.sort(key=lambda p: p[0])
+    if max_records <= 0:
+        return []
+    return [record for _, record in records[-max_records:]]
 
 
-def pool_of(cfg) -> list:
+def pool_of(cfg: dict) -> list[str]:
     return terms.merge_pool(cfg)
 
 
@@ -81,7 +92,7 @@ def needs_refresh(prev, fp) -> bool:
     return not isinstance(prev, dict) or prev.get("fingerprint") != fp
 
 
-def read_json(path):
+def read_json(path: str) -> dict | None:
     """Missing / unreadable / non-UTF-8 / bad JSON / top level not a dict -> None. Never raises
     (a corrupt state file counts as 'no history' so the next run rewrites it)."""
     try:
