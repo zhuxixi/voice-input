@@ -27,6 +27,7 @@ operation, repo, flag, root = sys.argv[1:]
 assert (operation, flag) == ('download', '--cache-dir')
 mode = os.environ.get('VOICE_TEST_HF_MODE', 'ready')
 if mode == 'fail':
+    print('fake hf: simulated download failure', file=sys.stderr)
     raise SystemExit(17)
 if mode == 'ready':
     snap = Path(root) / ('models--' + repo.replace('/', '--')) / 'snapshots' / ('a' * 40)
@@ -134,6 +135,7 @@ class TestDownloadNpuModel(unittest.TestCase):
         proc = self._run(mode="fail")
         self.assertEqual(proc.returncode, 17)
         self.assertEqual(proc.stdout, "")
+        self.assertIn("fake hf: simulated download failure", proc.stderr)
         self._assert_download_call(
             MODEL_REPOS["small-int8-ov"], "https://hf-mirror.com"
         )

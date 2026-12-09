@@ -999,8 +999,9 @@ class TestModelPrecheck(unittest.TestCase):
                 })
                 output = proc.stdout + proc.stderr
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("small-int8-ov", output)
-                self.assertIn("large-v3-turbo-int8-ov", output)
+                for alias in self.NPU_REPOS:
+                    with self.subTest(alias=alias):
+                        self.assertIn(alias, output)
 
     def test_ct2_model_found(self):
         for wrapper in self.WRAPPERS:
