@@ -8,6 +8,7 @@ archive.py (terms.py never imports this module). Every expected failure is a Ref
 ("failed", reason) that keeps the previous active list; transcription is never blocked.
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+import archive
 import terms
 from terms import _token_count, fill_terms
 
@@ -325,3 +327,47 @@ def refresh(index_path: str, terms_path: str, active_path: str, *, now: datetime
         f"({'estimated' if estimated else 'exact'}), model={model}, records={len(records)}, fp={fp[7:19]}")
     return RefreshResult("refreshed", kept=kept, tokens=tokens, estimated=bool(estimated),
                          records=len(records), fingerprint=fp, pinned_dropped=len(dropped))
+
+
+def cmd_status(path=None, out=None) -> int:
+    """只读查看活动词表：输出摘要与词条，不输出转写正文。"""
+    out = out or sys.stdout
+    state = read_json(path if path is not None else terms.ACTIVE_TERMS_PATH)
+    if state is None:
+        print("active-terms: missing", file=out)
+        return EXIT_OK
+    words = state.get("terms")
+    if state.get("version") != terms.ACTIVE_TERMS_VERSION or not isinstance(words, list) or not words:
+        print("active-terms: invalid", file=out)
+        return EXIT_OK
+    window = state.get("window") if isinstance(state.get("window"), dict) else {}
+    print(f"terms={len(words)} tokens={state.get('tokens')}/{terms.MAX_PROMPT_TOKENS} "
+          f"({'estimated' if state.get('estimated') else 'exact'}) model={state.get('model')} "
+          f"generated_at={state.get('generated_at')} records={window.get('records', '?')}", file=out)
+    print("words: " + ", ".join(str(w) for w in words), file=out)
+    return EXIT_OK
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    p = argparse.ArgumentParser(prog="active_terms.py",
+                                description="rank the reviewed hotword pool by last-24h transcripts (#59)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("refresh", help="call the model, validate, and atomically rewrite active-terms.json")
+    sub.add_parser("status", help="print the current active list summary and words")
+    args = p.parse_args(argv)
+    if args.cmd == "status":
+        return cmd_status()
+    result = refresh(os.path.join(archive.ARCHIVE_DIR, "index.jsonl"),
+                     terms.DEFAULT_TERMS_PATH, terms.ACTIVE_TERMS_PATH)
+    return EXIT_FAILED if result.status == "failed" else EXIT_OK
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:              # actionable message, no bare traceback (mirrors transcribe_once)
+        print(f"[active-terms] refresh failed ({type(e).__name__}); keeping previous active list", file=sys.stderr)
+        sys.exit(EXIT_FAILED)

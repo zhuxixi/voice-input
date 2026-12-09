@@ -427,3 +427,45 @@ class TestRefresh(_Tmp):
         self.assertNotIn("跑 pjob", joined)
         self.assertNotIn("sk-test", joined)
         self.assertNotIn("WezTerm", joined)
+
+
+class TestCli(_Tmp):
+    def test_main_maps_status_to_exit_codes(self):
+        active = self.path("active-terms.json")
+        with mock.patch.object(at, "refresh", return_value=at.RefreshResult("refreshed")) as r:
+            self.assertEqual(at.main(["refresh"]), 0)
+        r.assert_called_once()
+        self.assertEqual(r.call_args.args[0], os.path.join(at.archive.ARCHIVE_DIR, "index.jsonl"))
+        self.assertEqual(r.call_args.args[1], terms.DEFAULT_TERMS_PATH)
+        self.assertEqual(r.call_args.args[2], terms.ACTIVE_TERMS_PATH)
+        for status, code in (("unchanged", 0), ("no-input", 0), ("failed", 1)):
+            with mock.patch.object(at, "refresh", return_value=at.RefreshResult(status)):
+                self.assertEqual(at.main(["refresh"]), code, status)
+
+    def test_usage_error_is_2(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                at.main([])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_status_prints_summary_and_words_without_transcripts(self):
+        at.write_active_terms(self.path("active-terms.json"), {
+            "version": 1, "generated_at": "2026-12-09T12:00:00+08:00", "provider": "deepseek", "model": "m",
+            "tokens": 42, "estimated": False, "terms": ["zima", "jfox"], "fingerprint": "sha256:x",
+            "window": {"hours": 24, "records": 3, "from": "a", "to": "b"}})
+        out = io.StringIO()
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", self.path("active-terms.json")):
+            self.assertEqual(at.cmd_status(out=out), 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], "terms=2 tokens=42/200 (exact) model=m generated_at=2026-12-09T12:00:00+08:00 records=3")
+        self.assertEqual(lines[1], "words: zima, jfox")
+
+    def test_status_missing_or_invalid(self):
+        out = io.StringIO()
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", self.path("nope.json")):
+            self.assertEqual(at.cmd_status(out=out), 0)
+        self.assertEqual(out.getvalue().strip(), "active-terms: missing")
+        at.write_active_terms(self.path("bad.json"), {"version": 1, "terms": []})
+        out = io.StringIO()
+        self.assertEqual(at.cmd_status(self.path("bad.json"), out=out), 0)
+        self.assertEqual(out.getvalue().strip(), "active-terms: invalid")
