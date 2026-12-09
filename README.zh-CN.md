@@ -172,8 +172,8 @@ systemctl --user enable --now voice-hold.service
 | `VOICE_INPUT_ARCHIVE_KEEP_DAYS` | `0` | 归档保留期：`0` = 全量保留（默认）；`N>0` 时转写进程启动会删除 N 天前的录音目录。`index.jsonl` 不会被重写 | `systemctl --user edit voice-hold` 加 drop-in，如 `Environment=VOICE_INPUT_ARCHIVE_KEEP_DAYS=30` |
 | `VOICE_INPUT_PAUSE_MEDIA` | `1`（开） | 录音时自动暂停 MPRIS 播放器（Chrome 等），松手后恢复 | `VOICE_INPUT_PAUSE_MEDIA=0 ./voice-ptt.sh` |
 | `~/.config/voice-input/terms.json` | （无） | 自定义词汇热词，见下 | 编辑该文件 |
-| `~/.config/voice-input/terms.json` 中的 `pinned_terms` | `[]` | 刷新时或没有有效活动词表时优先占用 token 预算，无需在 `terms` 中重复填写 | 编辑 `terms.json` |
-| `~/.config/voice-input/active-terms.json` | 由 `active_terms.py refresh` 生成 | 转写时先按活动词表的顺序使用仍在总池中的词，再用 `terms.json` 中的其余词（固定词优先） | 删除文件后按 `terms.json` 顺序回退，直到下次成功刷新。要长期回退，停用定时器并删除文件（见下文） |
+| `~/.config/voice-input/terms.json` 中的 `pinned_terms` | `[]` | 每次读取词表和刷新时都优先占用 token 预算，无需在 `terms` 中重复填写 | 编辑 `terms.json` |
+| `~/.config/voice-input/active-terms.json` | 由 `active_terms.py refresh` 生成 | 转写时先用固定词，再按活动词表的顺序使用仍在总池中的其他活动词，最后用 `terms.json` 中的其余词 | 删除文件后按 `terms.json` 顺序回退（固定词优先），直到下次成功刷新。要长期回退，停用定时器并删除文件（见下文） |
 | `VOICE_INPUT_WAYLAND_METHOD` | `paste` | Wayland 上屏方式：`paste` = 剪贴板粘贴（`wl-copy` + `ydotool` 组合键），`type` = 模拟打字 | `systemctl --user edit voice-hold` 加 drop-in，如 `Environment=VOICE_INPUT_WAYLAND_METHOD=type` |
 | `VOICE_INPUT_PASTE_COMBO` | `ctrl+shift+v` | paste 方式的组合键（终端惯例；VS Code 等只认 `ctrl+v` 的应用改这个） | `systemctl --user edit voice-hold` 加 drop-in，如 `Environment=VOICE_INPUT_PASTE_COMBO=ctrl+v` |
 | `VOICE_INPUT_RESIDENT` | `1`（开） | 常驻转写 worker：模型跨听写常驻（daemon 启动即预热）。`0` = 退回旧的每次听写 spawn（每次都重新加载模型） | `systemctl --user edit voice-hold` 加 drop-in，如 `Environment=VOICE_INPUT_RESIDENT=0` |
@@ -264,7 +264,7 @@ transcribe_once.py 自动吃到词表。常驻转写 worker（#25）让模型跨
 - **健壮性**：文件缺失、格式损坏或非 UTF-8 都不会中断转写——自动降级为无热词转写并打印告警
 - **全引擎生效**：cuda/cpu（faster-whisper）与 npu（stateful 管线，#27）均支持
 
-`contrib/manage_terms.py list` 的编号按运行时顺序排列。仍在总池中的活动词按活动词表的顺序排在前面，之后是 `terms.json` 中的其余词（固定词优先）。没有有效活动词表时，整个总池都按 `terms.json` 的顺序排列，固定词优先。`list` 用 `(pinned)` 标记固定词，用 `(active)` 标记其余活动词。`add` / `remove` 仍只修改 `terms`。
+`contrib/manage_terms.py list` 的编号按运行时顺序排列。固定词按配置顺序排在最前，仍在总池中的其他活动词按活动词表顺序排在其后，最后是 `terms.json` 中的其余词。没有有效活动词表时，整个总池都按 `terms.json` 的顺序排列，固定词优先。修改 `pinned_terms` 后，下次读取词表立即生效，下次成功刷新会将固定词排在活动词表的开头。`list` 用 `(pinned)` 标记固定词，用 `(active)` 标记其余活动词。`add` / `remove` 仍只修改 `terms`。
 
 #### 动态活动词表（#59）
 

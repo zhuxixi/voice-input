@@ -4,6 +4,7 @@ Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-09T00:17:00+08:00（round 3 处置：R3-G1 重写 U2 为词级截断 + R3-D1/D2 接受并改）
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-09T20:36:00+08:00（round 4 处置：R4-G1 按 (B) 适配 manage_terms + R4-D1…D4 接受并改；用户将轮次上限提到 5）
 Revised: zai-coding-cn/glm-5.4 (selected) · zai-coding-cn/glm-5.4 (physical) @ 2026-12-09T20:54:00+08:00（round 5 收敛轮：R5-D1…D5 全部接受并改）
+Revised: openai/gpt-6 (selected) · openai/gpt-6 (physical) @ 2026-12-10T01:25:21+08:00（PR #60 Zima CR round 1，见实现备注）
 
 Issue: https://github.com/zhuxixi/voice-input/issues/59
 调研：`~/.github-issue-driven/zhuxixi/voice-input/issue-59/research/01-terms-pipeline-and-hooks.md`、`02-cloud-scheduler-and-deps.md`、`03-past-pr-decisions.md`
@@ -278,3 +279,10 @@ WantedBy=timers.target
 - 不改 `manage_terms.py` 的 `add` / `remove` 语义、不加 `pin/unpin` 子命令（另议）；`report()` / `list()` 改用 `effective_terms` 属本 issue 范围（R4-G1）。不改归档 schema（记录每次转写用的活动词表另议）。
 - 不做焦点窗口 / 应用上下文选词（#33 方案 A 维持否决）。
 - 不做进程内重试循环、不做 GUI、不加 `VOICE_INPUT_ACTIVE_TERMS` 之类的 env 开关（停 timer + 删文件即回退）。
+
+## 实现备注（PR #60 Zima CR round 1）
+
+- `fingerprint` 包含归一化后的固定词列表，保留配置顺序。固定词的增删或重排都会触发刷新，即使总池集合相同。
+- `effective_terms` 每次读取时都将总池内的固定词按配置顺序提到最前，随后是其余仍在总池中的活动词和总池余量。下次成功刷新会将固定词写到活动词表的开头。
+- `call_llm` 将 `http.client.HTTPException` 映射为 `RefreshError("network error")`，将构造或打开请求时的 `ValueError` 映射为 `RefreshError("bad base url")`。
+- 仅当指纹匹配且状态文件通过 `terms.load_active_terms` 校验时返回 `unchanged`。版本或词表无效时继续刷新，有效结果会覆盖旧文件。
