@@ -160,7 +160,7 @@ systemctl --user enable --now voice-hold.service
   然后 `systemctl --user daemon-reload && systemctl --user restart ydotool`。
 - 转写受 `VOICE_INPUT_TRANSCRIBE_TIMEOUT`（默认 120 秒）约束：挂死的子进程会被
   杀掉，热键继续可用而不是永久冻结；常驻 worker 同样在此超时被杀，并在下一次
-  听写时重建。NPU 清缓存后首次运行建议 ≥240s（冷编译）。
+  听写时重建。每个 NPU 模型首次使用会做一次性冷编译，建议超时 ≥240s。
 
 ## 配置
 
@@ -218,7 +218,8 @@ systemctl --user enable --now voice-hold.service
 转写——stateful 管线 + 构造期 `word_timestamps=True`，正是它让 `initial_prompt`/
 热词在 NPU 上可用（#27）。OmniBook（Core Ultra 258V，whisper-small int8）实测：
 **带词表约 1.0s / 8 秒语音**（旧静态管线约 0.3s 但带不了热词），另加每次约 1.4s
-模型加载。（`bench/npu-bench.py` 基准脚本仍测旧静态管线，数字与本引擎路径不同。）
+模型加载。`bench/npu-bench.py` 使用与 worker 相同的构造参数构建同一条 stateful
+管线，每次运行通过一个 `--model-dir` 指定一个模型目录。
 
 四个前置（缺一不可）：
 
@@ -228,21 +229,75 @@ systemctl --user enable --now voice-hold.service
 - 进程启动时 `LD_LIBRARY_PATH` 含 `/usr/lib/x86_64-linux-gnu`（三个 wrapper 与
   voice_hold 会自动注入；手工跑 CLI 需自己 export）
 
-模型是 OpenVINO 格式（与 faster-whisper 模型分开）：
-`huggingface-cli download OpenVINO/whisper-small-int8-ov`；`engine=npu` 时
-`VOICE_INPUT_MODEL` 默认 `small-int8-ov`。
+NPU 模型是 OpenVINO 格式（与 faster-whisper 模型分开）。用 `VOICE_INPUT_MODEL`
+选择下列稳定别名之一：
 
-注意：首次转写一次性冷编译约 **155s**（首次运行把 `VOICE_INPUT_TRANSCRIBE_TIMEOUT`
-设 ≥240——仓库示例服务已设 240）；编译缓存 `~/.cache/voice-input/npu-compile-cache`
-（约 2.4GB，含历史条目；可整目录删，代价一次 155s 重编译）让后续加载降到约 1.4s。
-可先跑一次 `VOICE_INPUT_ENGINE=npu ./test-mic.sh` 预热，或接受第一次听写较慢。
-热词（terms.json）自 #27 起 **NPU 支持**（stateful 管线 + 构造期 word_timestamps）；
-热词是概率性软引导而非保证，偶尔也会改动附近的常用词（实测例：语音 → 语言）。Wayland 按住说话链路经
-transcribe_once.py 自动吃到词表。常驻转写 worker（#25）让模型跨听写复用：daemon
-启动即预热，每次听写省下约 1.0–1.45s 的模型加载；清空编译缓存后的首次听写也不再
-在听写内部付 ~155s 冷编译（编译挪到 daemon 启动期）。`bench/hold-latency.py`
-可分别测两条路径（常驻 vs 旧的每次 spawn）。转写前会先裁静音（#32）：只有检测到的
-语音会送进 `WhisperPipeline`，长停顿录音的解码时间也随之缩短。`VOICE_INPUT_VAD=0` 关闭该行为。
+| 别名 | Hugging Face 仓库 | 定位 |
+|---|---|---|
+| `small-int8-ov` | `OpenVINO/whisper-small-int8-ov` | 默认 |
+| `large-v3-turbo-int8-ov`（A） | `OpenVINO/whisper-large-v3-turbo-int8-ov` | OmniBook 推荐候选 |
+| `large-v3-turbo-fp16-ov-npu`（B） | `movensys/whisper-large-v3-turbo-fp16-ov-npu` | 备选 |
+
+选择模型前先下载：
+
+```bash
+./download-npu-model.sh large-v3-turbo-int8-ov
+```
+
+命令接受表中任一名称，在 stdout 打印解析出的本地 snapshot 路径，并在下载后
+离线重新校验 snapshot。默认端点是 `https://hf-mirror.com`，可用 `HF_ENDPOINT`
+覆盖。别名错误、venv 中缺少 `hf` CLI 或校验失败时退出码为 1；`hf` 下载失败时
+保留 `hf` 的退出码。启动／预检会拒绝未知别名并列出支持的别名。服务不会联网
+补取缺失模型；运行错误会给出下面两条可执行指引（仓库 ID 见上表）：
+
+```bash
+./download-npu-model.sh <alias>
+HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download <repo_id>
+```
+
+在已配置 `Environment=VOICE_INPUT_ENGINE=npu` 的 OmniBook NPU 服务上切换模型时，
+先下载目标模型，再编辑服务 drop-in：
+
+```bash
+systemctl --user edit voice-hold
+```
+
+```ini
+[Service]
+Environment=VOICE_INPUT_MODEL=large-v3-turbo-int8-ov
+```
+
+然后 reload 并重启常驻 worker：
+
+```bash
+systemctl --user daemon-reload && systemctl --user restart voice-hold
+journalctl --user -u voice-hold -n 50
+```
+
+worker 只在启动时加载一次模型，**不支持运行中热切换**，因此必须重启。回切时
+重复上述步骤，改成 `Environment=VOICE_INPUT_MODEL=small-int8-ov` 或
+`Environment=VOICE_INPUT_MODEL=large-v3-turbo-fp16-ov-npu`。
+
+重启后先在 worker ready 行确认 `engine=npu`，用新模型听写一个短句，再检查
+`~/.local/share/voice-input/recordings/index.jsonl` 最新一行的 `model` 字段。
+此检查要求开启归档（`VOICE_INPUT_ARCHIVE=1`，默认开启）。
+
+注意：
+
+- 每个模型首次使用都会在 **worker 启动时**做一次 NPU 编译。本 OmniBook 实测
+  small 约 **155 秒**，A/B 约 **130–131 秒**；请保持
+  `VOICE_INPUT_TRANSCRIBE_TIMEOUT` ≥ 240（仓库示例服务已设 240）。编译缓存
+  `~/.cache/voice-input/npu-compile-cache` 可跨重启复用，后续加载直接使用已有缓存。
+- 热词（terms.json）自 #27 起 **NPU 支持**（stateful 管线 + 构造期
+  `word_timestamps`）。热词是概率性软引导而非保证，偶尔也会改动附近的常用词
+  （实测例：语音 → 语言）。Wayland 按住说话链路经 transcribe_once.py 自动吃到
+  词表。Turbo 模型在当前术语词表提示词下标点偏少，这是现有共享提示词链路的
+  已知限制。
+- 常驻转写 worker（#25）让模型跨听写复用：daemon 启动即预热，每次听写省下约
+  1.0–1.45s 的模型加载；首次冷编译也在 daemon 启动期完成，不计入第一次听写。
+  `bench/hold-latency.py` 可分别测两条路径（常驻 vs 旧的每次 spawn）。
+- 转写前会先裁静音（#32）：只有检测到的语音会送进 `WhisperPipeline`，长停顿
+  录音的解码时间也随之缩短。`VOICE_INPUT_VAD=0` 关闭该行为。
 
 ### 自定义词汇（热词）
 
