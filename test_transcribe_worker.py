@@ -44,6 +44,10 @@ class WorkerHarness(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.mkdtemp(prefix="vh-worker-test-")
         self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
+        _active_patch = mock.patch.object(terms, "ACTIVE_TERMS_PATH",
+                                          os.path.join(self._tmp, "no-active-terms.json"))
+        _active_patch.start()
+        self.addCleanup(_active_patch.stop)
         self.terms_path = os.path.join(self._tmp, "terms.json")
         with open(self.terms_path, "w", encoding="utf-8") as fh:
             fh.write(TERMS)

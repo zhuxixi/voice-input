@@ -163,9 +163,9 @@ def load_active_terms(path: str | None = None) -> list[str] | None:
 def effective_terms(cfg: dict, active_loader=None) -> list:
     """What the transcription side feeds to build_prompt and the echo guard (#59 D3).
 
-    Order = active words that are still in the pool (active order) + the rest of the pool (config
-    order). Missing/invalid active list -> the pool. Never raises: any exception degrades to
-    cfg["terms"].
+    At read time, pinned words in the pool come first in config order, followed by unpinned active
+    words still in the pool in active order and then the remaining pool words in config order.
+    A missing or invalid active list gives pool order. Any exception falls back to cfg["terms"].
     """
     try:
         pool = merge_pool(cfg)
@@ -173,10 +173,13 @@ def effective_terms(cfg: dict, active_loader=None) -> list:
         if active is None:
             return pool
         pool_cf = {t.casefold() for t in pool}
-        in_pool = [a for a in active if a.casefold() in pool_cf]
-        active_cf = {a.casefold() for a in in_pool}
-        rest = [p for p in pool if p.casefold() not in active_cf]
-        return in_pool + rest
+        pinned = [p for p in pinned_terms_of(cfg) if p.casefold() in pool_cf]
+        pinned_cf = {p.casefold() for p in pinned}
+        active_candidates = pool_cf - pinned_cf
+        in_pool = [a for a in active if a.casefold() in active_candidates]
+        ordered_cf = pinned_cf | {a.casefold() for a in in_pool}
+        rest = [p for p in pool if p.casefold() not in ordered_cf]
+        return pinned + in_pool + rest
     except Exception as e:
         print(f"[voice-input] effective_terms failed, degrade to terms.json: {e}", file=sys.stderr)
         src = cfg.get("terms", []) if isinstance(cfg, dict) else []

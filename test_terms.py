@@ -785,6 +785,11 @@ class TestEffectiveTerms(unittest.TestCase):
         self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: ["c", "a"]),
                          ["c", "a", "b", "d"])
 
+    def test_pinned_lifted_at_read_time(self):
+        self.cfg["pinned_terms"] = ["d"]
+        self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: ["c", "a"]),
+                         ["d", "c", "a", "b"])
+
     def test_stale_active_word_is_dropped_and_rest_appended(self):  # Review Focus 1
         self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: ["gone", "D"]),
                          ["D", "a", "b", "c"])

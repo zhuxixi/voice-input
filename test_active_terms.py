@@ -82,18 +82,28 @@ class TestFingerprint(_Tmp):
     def test_stable_across_key_order_and_sensitive_to_inputs(self):
         a = [_rec("2026-12-09T11:00:00", "x")]
         b = [{"final": "x", "raw": "x", "ts": "2026-12-09T11:00:00"}]
-        fp = at.fingerprint(a, ["zima", "jfox"], model="m", base_url="https://x")
+        fp = at.fingerprint(a, ["zima", "jfox"], pinned=[], model="m", base_url="https://x")
         self.assertTrue(fp.startswith("sha256:"))
-        self.assertEqual(fp, at.fingerprint(b, ["jfox", "zima"], model="m", base_url="https://x"))
-        self.assertNotEqual(fp, at.fingerprint(a + [_rec("2026-12-09T11:30:00", "y")], ["zima", "jfox"], model="m", base_url="https://x"))
-        self.assertNotEqual(fp, at.fingerprint(a, ["zima"], model="m", base_url="https://x"))
-        self.assertNotEqual(fp, at.fingerprint(a, ["zima", "jfox"], model="m2", base_url="https://x"))
-        self.assertNotEqual(fp, at.fingerprint(a, ["zima", "jfox"], model="m", base_url="https://y"))
+        self.assertEqual(fp, at.fingerprint(b, ["jfox", "zima"], pinned=[], model="m", base_url="https://x"))
+        self.assertNotEqual(fp, at.fingerprint(a + [_rec("2026-12-09T11:30:00", "y")],
+                                               ["zima", "jfox"], pinned=[], model="m", base_url="https://x"))
+        self.assertNotEqual(fp, at.fingerprint(a, ["zima"], pinned=[], model="m", base_url="https://x"))
+        self.assertNotEqual(fp, at.fingerprint(a, ["zima", "jfox"], pinned=[], model="m2", base_url="https://x"))
+        self.assertNotEqual(fp, at.fingerprint(a, ["zima", "jfox"], pinned=[], model="m", base_url="https://y"))
 
     def test_extra_record_fields_do_not_change_fingerprint(self):
-        fp1 = at.fingerprint([_rec("2026-12-09T11:00:00", "x")], ["z"], model="m", base_url="u")
+        fp1 = at.fingerprint([_rec("2026-12-09T11:00:00", "x")], ["z"], pinned=[], model="m", base_url="u")
         r = _rec("2026-12-09T11:00:00", "x"); r["vad"] = {"status": "kept", "spans": [1, 2, 3]}
-        self.assertEqual(fp1, at.fingerprint([r], ["z"], model="m", base_url="u"))
+        self.assertEqual(fp1, at.fingerprint([r], ["z"], pinned=[], model="m", base_url="u"))
+
+    def test_pinned_order_changes_fingerprint(self):
+        records = [_rec("2026-12-09T11:00:00", "x")]
+        pool = ["a", "b", "zima"]
+        kwargs = {"model": "m", "base_url": "https://x"}
+        self.assertNotEqual(at.fingerprint(records, pool, pinned=[], **kwargs),
+                            at.fingerprint(records, pool, pinned=["zima"], **kwargs))
+        self.assertNotEqual(at.fingerprint(records, pool, pinned=["a", "b"], **kwargs),
+                            at.fingerprint(records, pool, pinned=["b", "a"], **kwargs))
 
     def test_needs_refresh(self):
         self.assertTrue(at.needs_refresh(None, "sha256:x"))
@@ -218,11 +228,12 @@ class TestWriteActiveTerms(_Tmp):
 class _FakeAPI:
     """Thread-local OpenAI-compatible endpoint: records the last request, answers with a script."""
 
-    def __init__(self, status=200, body=None, raw=None):
+    def __init__(self, status=200, body=None, raw=None, truncate=False):
         self.requests = []
         self.status = status
         self.body = body if body is not None else {"choices": [{"message": {"content": '{"ranked":["zima"]}'}}]}
         self.raw = raw                      # bytes sent verbatim instead of JSON (for non-JSON responses)
+        self.truncate = truncate
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -233,9 +244,11 @@ class _FakeAPI:
                 payload = api.raw if api.raw is not None else json.dumps(api.body).encode("utf-8")
                 self.send_response(api.status)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Length", str(len(payload) + (10 if api.truncate else 0)))
                 self.end_headers()
                 self.wfile.write(payload)
+                if api.truncate:
+                    self.close_connection = True
 
             def log_message(self, *a):  # keep test output clean
                 pass
@@ -273,6 +286,17 @@ class TestCallLlm(unittest.TestCase):
     def test_base_url_trailing_slash_is_tolerated(self):
         self._call(base_url=self.api.url + "/")
         self.assertEqual(self.api.requests[0]["path"], "/chat/completions")
+
+    def test_schemeless_base_url_is_bad_base_url(self):
+        with self.assertRaises(at.RefreshError) as cm:
+            self._call(base_url="api.example.com")
+        self.assertEqual(str(cm.exception), "bad base url")
+
+    def test_truncated_body_is_network_error(self):
+        self.api.truncate = True
+        with self.assertRaises(at.RefreshError) as cm:
+            self._call()
+        self.assertEqual(str(cm.exception), "network error")
 
     def test_http_error_is_short_reason_without_body(self):
         self.api.status, self.api.body = 401, {"error": "SECRET BODY"}
@@ -354,6 +378,21 @@ class TestRefresh(_Tmp):
         self.assertEqual(calls, [])
         self.assertEqual(Path(self.active).read_bytes(), before)
 
+    def test_pinning_an_existing_pool_word_triggers_refresh(self):
+        pool = ["pjob", "jfox"]
+        self._terms(pool, pinned=[])
+        llm = mock.Mock(return_value='{"ranked": ["pjob"]}')
+        baseline = self._run(llm)
+        self.assertEqual(baseline.status, "refreshed")
+        self.assertEqual(at.read_json(self.active)["terms"], ["pjob", "jfox"])
+        llm.reset_mock()
+
+        self._terms(pool, pinned=["jfox"])
+        res = self._run(llm)
+        self.assertEqual(res.status, "refreshed")
+        llm.assert_called_once()
+        self.assertEqual(at.read_json(self.active)["terms"], ["jfox", "pjob"])
+
     def test_unchanged_without_api_key_proves_key_is_read_after_fingerprint(self):
         self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
         self.env = {}                                   # no key at all
@@ -402,6 +441,22 @@ class TestRefresh(_Tmp):
         res = self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
         self.assertEqual(res.status, "refreshed")
         self.assertEqual(terms.load_active_terms(self.active)[0], "pjob")
+
+    def test_stale_version_state_self_heals(self):
+        llm = mock.Mock(return_value='{"ranked": ["pjob"]}')
+        baseline = self._run(llm)
+        self.assertEqual(baseline.status, "refreshed")
+        state = at.read_json(self.active)
+        at.write_active_terms(self.active, {**state, "version": 99, "terms": "oops"})
+        llm.reset_mock()
+
+        with mock.patch.object(terms, "_ACTIVE_TERMS_STATE", {"warned": False}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            res = self._run(llm)
+        self.assertEqual(res.status, "refreshed")
+        llm.assert_called_once()
+        self.assertEqual(res.fingerprint, baseline.fingerprint)
+        self.assertEqual(terms.load_active_terms(self.active), state["terms"])
 
     def test_pinned_overflow_logs_one_warning_and_still_writes(self):  # Review Focus 4
         self.terms_path = self._terms(["a", "b", "c"], pinned=["a", "b", "c"])

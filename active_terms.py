@@ -10,6 +10,7 @@ archive.py (terms.py never imports this module). Every expected failure is a Ref
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import socket
@@ -39,8 +40,8 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
 
 
 class RefreshError(RuntimeError):
-    """Cloud call failed. Message is one short reason, never the response body:
-    `http <status>` / `timeout` / `network error` / `bad response json` / `bad response shape`."""
+    """Cloud call failed. The message is a short reason such as `http <status>`, `timeout`,
+    `network error`, `bad base url`, `bad response json` or `bad response shape`."""
 
 
 def load_archive_window(
@@ -86,11 +87,12 @@ def pool_of(cfg: dict) -> list[str]:
     return terms.merge_pool(cfg)
 
 
-def fingerprint(records, pool, *, model, base_url) -> str:
-    """sha256 over canonical JSON of (sorted records, sorted pool, model, base_url) — key-order independent."""
+def fingerprint(records, pool, *, pinned, model, base_url) -> str:
+    """Hash canonical JSON with sorted records and pool, ordered pinned terms, model and base URL."""
     payload = {
         "records": sorted((str(r.get("ts", "")), r.get("raw", ""), r.get("final", "")) for r in records),
         "pool": sorted(pool),
+        "pinned": list(pinned),
         "model": model,
         "base_url": base_url,
     }
@@ -209,9 +211,9 @@ def call_llm(messages: list[dict], *, base_url: str, model: str, api_key: str, t
     body = json.dumps({"model": model, "messages": messages,
                        "response_format": {"type": "json_object"},
                        "max_tokens": LLM_MAX_TOKENS, "temperature": 0}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, method="POST", headers={
-        "Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
     try:
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
@@ -224,8 +226,10 @@ def call_llm(messages: list[dict], *, base_url: str, model: str, api_key: str, t
         if isinstance(e.reason, (TimeoutError, socket.timeout)):
             raise RefreshError("timeout") from None
         raise RefreshError("network error") from None
-    except OSError:
+    except (OSError, http.client.HTTPException):
         raise RefreshError("network error") from None
+    except ValueError:
+        raise RefreshError("bad base url") from None
     try:
         obj = json.loads(raw.decode("utf-8"))
     except Exception:
@@ -286,8 +290,9 @@ def refresh(index_path: str, terms_path: str, active_path: str, *, now: datetime
     if not records:
         log("[active-terms] no records in last 24h")
         return RefreshResult("no-input", "no records in last 24h")
-    fp = fingerprint(records, pool, model=model, base_url=base_url)
-    if not needs_refresh(read_json(active_path), fp):
+    fp = fingerprint(records, pool, pinned=pinned, model=model, base_url=base_url)
+    prev = read_json(active_path)
+    if not needs_refresh(prev, fp) and terms.load_active_terms(active_path) is not None:
         log("[active-terms] unchanged (fingerprint match)")
         return RefreshResult("unchanged", fingerprint=fp)
     api_key = env.get(ENV_API_KEY, "")
