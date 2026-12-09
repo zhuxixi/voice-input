@@ -116,14 +116,14 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_messages(pool, pinned, records) -> list:
+def build_messages(pool: list[str], pinned: list[str], records: list[dict]) -> list[dict]:
     user = json.dumps({"总池": list(pool), "固定词": list(pinned),
                        "转写": [{"raw": r.get("raw", ""), "final": r.get("final", "")} for r in records]},
                       ensure_ascii=False)
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 
-def parse_ranked(content, pool):
+def parse_ranked(content: str | None, pool: list[str]) -> list[str] | None:
     """Model answer -> pool-canonical term list (deduped, model order), None when unusable, [] when
     every item was outside the pool. Pool membership is casefold; output keeps the pool's spelling."""
     if not isinstance(content, str) or not content.strip():
@@ -146,7 +146,8 @@ def parse_ranked(content, pool):
     return out
 
 
-def select_terms(pool, pinned, ranked, token_count=_token_count):
+def select_terms(pool: list[str], pinned: list[str], ranked: list[str],
+                 token_count=_token_count) -> tuple[list[str], int | None, bool]:
     """Order = pinned (config order) + ranked non-pinned (model order) + rest of pool, then fill_terms.
     Pinned overflow: fill_terms keeps only the first word unconditionally, so tail pinned words can be
     truncated — the caller detects that by comparing `kept` with `pinned`."""

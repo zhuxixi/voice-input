@@ -126,6 +126,7 @@ class TestBuildMessages(_Tmp):
         self.assertEqual(user["固定词"], ["zima"])
         self.assertEqual(len(user["转写"]), 3)
         self.assertEqual(set(user["转写"][0]), {"raw", "final"})
+        self.assertEqual(user["转写"][0], {"raw": RECORDS[0]["raw"], "final": RECORDS[0]["final"]})
 
 
 class TestParseRanked(unittest.TestCase):
