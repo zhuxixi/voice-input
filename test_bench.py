@@ -1,9 +1,8 @@
 """bench/npu-bench.py 纯函数层单测(#17 A2)。
 
 文件名含连字符不能 `import bench.npu_bench`,用 importlib 按路径加载
-(与其它 test_* 一致:stdlib unittest,无 pytest)。run_bench 是真集成
-(真实模型+设备),不做 mock——mock openvino_genai 什么都证明不了(spec
-可测性拆分),交给 Task 3/4 的实跑覆盖。
+(与其它 test_* 一致:stdlib unittest,无 pytest)。run_bench 的真实模型/设备
+实跑仍由集成测试覆盖;这里只注入工厂验证构造参数与导入边界。
 """
 
 import importlib.util
@@ -11,6 +10,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 _REPO = os.path.dirname(os.path.abspath(__file__))
 _SCRIPT = os.path.join(_REPO, "bench", "npu-bench.py")
@@ -128,6 +128,67 @@ class TestPurity(unittest.TestCase):
             cwd=_REPO, capture_output=True,
         )
         self.assertEqual(proc.returncode, 2)
+
+    def test_injected_pipeline_factory_does_not_pull_openvino(self):
+        code = f"""
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location('npu_bench', {_SCRIPT!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod._load_wav = lambda path: [0.0]
+
+class FakePipeline:
+    def generate(self, samples, **kwargs):
+        return 'benchmark text'
+
+def build(model_dir, **kwargs):
+    return FakePipeline()
+
+mod.run_bench('/fake-model', 'NPU', 'fixture.wav', runs=1,
+              pipeline_factory=build)
+sys.exit(0 if ('openvino' not in sys.modules and
+               'openvino_genai' not in sys.modules) else 1)
+"""
+        proc = subprocess.run([sys.executable, "-c", code],
+                              cwd=_REPO, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+
+
+class TestNpuBenchKwargs(unittest.TestCase):
+    """NPU 基准与 worker 共用构造参数;工厂注入不加载 OpenVINO。"""
+
+    def test_construction_matches_worker_kwargs(self):
+        calls = []
+
+        class FakePipeline:
+            def generate(self, samples, **kwargs):
+                return 'benchmark text'
+
+        def build(model_dir, **kwargs):
+            calls.append((model_dir, kwargs))
+            return FakePipeline()
+
+        with mock.patch.dict(os.environ), mock.patch.object(
+                bench, '_load_wav', return_value=[0.0]):
+            bench.run_bench('/fake-model', 'NPU', 'fixture.wav', runs=1,
+                            npu_platform='test-platform', pipeline_factory=build)
+            bench.run_bench('/fake-model', 'NPU', 'fixture.wav', runs=1,
+                            pipeline_factory=build)
+            bench.run_bench('/fake-model', 'CPU', 'fixture.wav', runs=1,
+                            npu_platform='test-platform', pipeline_factory=build)
+        self.assertEqual(calls, [
+            ('/fake-model', dict(bench.engine.npu_pipeline_kwargs(), device='NPU',
+                                NPU_PLATFORM='test-platform')),
+            ('/fake-model', dict(bench.engine.npu_pipeline_kwargs(), device='NPU')),
+            ('/fake-model', {'device': 'CPU'}),
+        ])
+
+    def test_watchdog_stops_a_blocked_child(self):
+        import signal
+
+        self.assertIsNone(bench._run_with_watchdog(signal.pause, wall_s=1))
 
 
 
