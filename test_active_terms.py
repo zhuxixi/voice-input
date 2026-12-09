@@ -469,3 +469,11 @@ class TestCli(_Tmp):
         out = io.StringIO()
         self.assertEqual(at.cmd_status(self.path("bad.json"), out=out), 0)
         self.assertEqual(out.getvalue().strip(), "active-terms: invalid")
+
+        for name, content in (("malformed.json", "{ broken"), ("array.json", "[1, 2]")):
+            with self.subTest(name=name):
+                path = self.path(name)
+                Path(path).write_text(content, encoding="utf-8")
+                out = io.StringIO()
+                self.assertEqual(at.cmd_status(path, out=out), 0)
+                self.assertEqual(out.getvalue(), "active-terms: invalid\n")

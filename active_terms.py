@@ -329,15 +329,17 @@ def refresh(index_path: str, terms_path: str, active_path: str, *, now: datetime
                          records=len(records), fingerprint=fp, pinned_dropped=len(dropped))
 
 
-def cmd_status(path=None, out=None) -> int:
+def cmd_status(path: str | None = None, out=None) -> int:
     """只读查看活动词表：输出摘要与词条，不输出转写正文。"""
     out = out or sys.stdout
-    state = read_json(path if path is not None else terms.ACTIVE_TERMS_PATH)
-    if state is None:
+    path = path if path is not None else terms.ACTIVE_TERMS_PATH
+    if not os.path.exists(path):
         print("active-terms: missing", file=out)
         return EXIT_OK
-    words = state.get("terms")
-    if state.get("version") != terms.ACTIVE_TERMS_VERSION or not isinstance(words, list) or not words:
+    state = read_json(path)
+    words = state.get("terms") if state is not None else None
+    if (state is None or state.get("version") != terms.ACTIVE_TERMS_VERSION
+            or not isinstance(words, list) or not words):
         print("active-terms: invalid", file=out)
         return EXIT_OK
     window = state.get("window") if isinstance(state.get("window"), dict) else {}
@@ -348,7 +350,7 @@ def cmd_status(path=None, out=None) -> int:
     return EXIT_OK
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     p = argparse.ArgumentParser(prog="active_terms.py",
                                 description="rank the reviewed hotword pool by last-24h transcripts (#59)")
