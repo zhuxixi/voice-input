@@ -11,7 +11,10 @@ archive.py (terms.py never imports this module). Every expected failure is a Ref
 import hashlib
 import json
 import os
+import socket
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
 
 import terms
@@ -193,3 +196,40 @@ def write_active_terms(path: str, state: dict) -> None:
             pass
         raise
     _fsync_dir(directory)
+
+
+def call_llm(messages: list[dict], *, base_url: str, model: str, api_key: str, timeout: int = LLM_TIMEOUT_S) -> str:
+    """POST {base_url}/chat/completions (OpenAI-compatible; DeepSeek first) and return the message content.
+    RefreshError messages are short literals and never include the response body."""
+    url = base_url.rstrip("/") + "/chat/completions"
+    body = json.dumps({"model": model, "messages": messages,
+                       "response_format": {"type": "json_object"},
+                       "max_tokens": LLM_MAX_TOKENS, "temperature": 0}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        code = e.code
+        e.close()
+        raise RefreshError(f"http {code}") from None
+    except (TimeoutError, socket.timeout):
+        raise RefreshError("timeout") from None
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (TimeoutError, socket.timeout)):
+            raise RefreshError("timeout") from None
+        raise RefreshError("network error") from None
+    except OSError:
+        raise RefreshError("network error") from None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise RefreshError("bad response json") from None
+    try:
+        content = obj["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RefreshError("bad response shape") from None
+    if not isinstance(content, str):
+        raise RefreshError("bad response shape")
+    return content

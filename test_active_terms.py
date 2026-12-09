@@ -6,8 +6,10 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 import active_terms as at
@@ -209,3 +211,86 @@ class TestWriteActiveTerms(_Tmp):
                 at.write_active_terms(p, {**self.STATE, "terms": ["new"]})
         self.assertEqual(open(p, "rb").read(), before)
         self.assertEqual(os.listdir(self._tmp), ["active-terms.json"])
+
+
+class _FakeAPI:
+    """Thread-local OpenAI-compatible endpoint: records the last request, answers with a script."""
+
+    def __init__(self, status=200, body=None, raw=None):
+        self.requests = []
+        self.status = status
+        self.body = body if body is not None else {"choices": [{"message": {"content": '{"ranked":["zima"]}'}}]}
+        self.raw = raw                      # bytes sent verbatim instead of JSON (for non-JSON responses)
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                api.requests.append({"path": self.path, "auth": self.headers.get("Authorization"),
+                                     "ctype": self.headers.get("Content-Type"),
+                                     "body": json.loads(self.rfile.read(int(self.headers["Content-Length"])))})
+                payload = api.raw if api.raw is not None else json.dumps(api.body).encode("utf-8")
+                self.send_response(api.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *a):  # keep test output clean
+                pass
+
+        self._srv = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._srv.server_port}"
+        self._t = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._t.start()
+
+    def close(self):
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+class TestCallLlm(unittest.TestCase):
+    def setUp(self):
+        self.api = _FakeAPI()
+        self.addCleanup(self.api.close)
+
+    def _call(self, **kw):
+        args = dict(base_url=self.api.url, model="deepseek-flash", api_key="sk-test", timeout=5)
+        args.update(kw)
+        return at.call_llm([{"role": "user", "content": "hi"}], **args)
+
+    def test_request_shape_and_content_returned(self):
+        self.assertEqual(self._call(), '{"ranked":["zima"]}')
+        req = self.api.requests[0]
+        self.assertEqual(req["path"], "/chat/completions")
+        self.assertEqual(req["auth"], "Bearer sk-test")
+        self.assertEqual(req["ctype"], "application/json")
+        self.assertEqual(req["body"]["model"], "deepseek-flash")
+        self.assertEqual(req["body"]["response_format"], {"type": "json_object"})
+        self.assertEqual(req["body"]["messages"][0]["content"], "hi")
+
+    def test_base_url_trailing_slash_is_tolerated(self):
+        self._call(base_url=self.api.url + "/")
+        self.assertEqual(self.api.requests[0]["path"], "/chat/completions")
+
+    def test_http_error_is_short_reason_without_body(self):
+        self.api.status, self.api.body = 401, {"error": "SECRET BODY"}
+        with self.assertRaises(at.RefreshError) as cm:
+            self._call()
+        self.assertEqual(str(cm.exception), "http 401")
+
+    def test_non_json_response(self):
+        self.api.raw = b"<html>gateway</html>"
+        with self.assertRaises(at.RefreshError) as cm:
+            self._call()
+        self.assertEqual(str(cm.exception), "bad response json")
+
+    def test_missing_choices(self):
+        self.api.body = {"ok": True}
+        with self.assertRaises(at.RefreshError) as cm:
+            self._call()
+        self.assertEqual(str(cm.exception), "bad response shape")
+
+    def test_connection_refused_is_network_error(self):
+        with self.assertRaises(at.RefreshError) as cm:
+            at.call_llm([], base_url="http://127.0.0.1:9", model="m", api_key="k", timeout=2)
+        self.assertEqual(str(cm.exception), "network error")
