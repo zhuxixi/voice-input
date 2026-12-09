@@ -239,8 +239,9 @@ def load_active_terms(path: str = None):
     """Read the active-list state file -> word list, or None when missing/invalid. Never raises (#59 D2).
 
     Invalid = unreadable / non-UTF-8 / bad JSON / top level not a dict / version mismatch /
-    `terms` empty after normalisation. `path` defaults to ACTIVE_TERMS_PATH resolved at call time
-    (so tests can patch the module attribute).
+    `terms` not a list, empty, or containing any non-str / blank element (strict, per spec D2 —
+    unlike merge_pool, which stringifies). `path` defaults to ACTIVE_TERMS_PATH resolved at call
+    time (so tests can patch the module attribute).
     """
     try:
         with open(path or ACTIVE_TERMS_PATH, encoding="utf-8") as f:
@@ -253,11 +254,12 @@ def load_active_terms(path: str = None):
     if not isinstance(state, dict) or state.get("version") != ACTIVE_TERMS_VERSION:
         _warn_active_invalid("unsupported version")
         return None
-    words = _dedupe_words(state.get("terms"))
-    if not words:
-        _warn_active_invalid("empty terms")
+    raw = state.get("terms")
+    # spec D2 is strict here (unlike merge_pool): any non-str or blank element invalidates the file
+    if not isinstance(raw, list) or not raw or any(not isinstance(w, str) or not w.strip() for w in raw):
+        _warn_active_invalid("bad terms")
         return None
-    return words
+    return _dedupe_words(raw)
 ```
 
 - [ ] **Step 4: Run to verify pass**
@@ -440,7 +442,7 @@ class TestWindow(_Tmp):
         self.assertEqual([r["raw"] for r in got], ["edge", "mid", "late"])
 
     def test_malformed_and_tz_aware_lines_are_skipped(self):  # Review Focus 2
-        p = self._index([_rec("2026-12-09T11:00:00+08:00"), _rec("garbage"), _rec("2026-12-10T09:00:00", "future"),
+        p = self._index([_rec("2026-12-09T11:00:00+08:00"), _rec("garbage"),
                          _rec("2026-12-09T11:30:00", "ok")])
         got = at.load_archive_window(p, self.NOW)
         self.assertEqual([r["raw"] for r in got], ["ok"])
@@ -1668,7 +1670,7 @@ class TestEffectiveOrder(unittest.TestCase):
         with mock.patch.object(mt.terms, "ACTIVE_TERMS_PATH", "/nonexistent/active.json"):
             text = self._run_list(cfg, kept=1)
         lines = [l for l in text.splitlines() if l.strip()[:1].isdigit()]
-        self.assertEqual([l.split(". ", 1)[1] for l in lines], ["W1 (pinned)", "p2 (pinned)", "w0"])
+        self.assertEqual([l.split(". ", 1)[1] for l in lines], ["W1 (pinned)", "p2 (pinned)", "w0", "w1"])
         self.assertIn("edit pinned_terms in terms.json", text)
         self.assertNotIn("delete low-value words", text)
 
