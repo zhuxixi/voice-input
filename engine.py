@@ -159,11 +159,15 @@ def default_model(engine: str) -> str:
 def ov_snapshots_base(model: str) -> str:
     """OpenVINO 模型的 HF hub snapshots 目录(仅拼路径,不检查存在性)。"""
     import npu_engine
+    env = dict(os.environ)
+    if not env.get("HOME"):
+        from pathlib import Path
+        env["HOME"] = str(Path.home())
     try:
-        return str(npu_engine.model_snapshots_base(model, os.environ))
+        return str(npu_engine.model_snapshots_base(model, env))
     except ValueError:
         # terms probes paths before build_model validates an explicitly bad alias.
-        return str(npu_engine.cache_root(os.environ)
+        return str(npu_engine.cache_root(env)
                    / f"models--OpenVINO--whisper-{model}" / "snapshots")
 
 
@@ -199,11 +203,15 @@ def resolve_model_path(model: str = None, base: str = None, layout: str = "ct2")
     """
     if layout not in _LAYOUT_PREDICATE:
         raise ValueError(f"[voice-input] unknown model layout {layout!r}")
-    if model is None:
-        model = model_name(os.environ)
     if layout == "ov":
+        if model is None:
+            configured = os.environ.get(ENV_MODEL)
+            model = (configured if configured and configured.strip()
+                     else default_model("npu"))
         import npu_engine
         return npu_engine.resolve_model_path(model, base=base)
+    if model is None:
+        model = model_name(os.environ)
     predicate = _LAYOUT_PREDICATE[layout]
     if base is None:
         base = snapshots_base(model)

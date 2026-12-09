@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -409,6 +410,16 @@ class TestOvResolve(unittest.TestCase):
                 "models--OpenVINO--whisper-small-int8-ov/snapshots"),
         )
 
+    def test_ov_snapshots_base_supplements_missing_home_in_production(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            Path, "home", return_value=Path("/fallback/home")
+        ):
+            self.assertEqual(
+                engine.ov_snapshots_base("small-int8-ov"),
+                "/fallback/home/.cache/huggingface/hub/"
+                "models--OpenVINO--whisper-small-int8-ov/snapshots",
+            )
+
     def test_resolve_ov_layout_found(self):
         with tempfile.TemporaryDirectory() as root:
             snap = os.path.join(root, "snapshots", "abc123")
@@ -416,6 +427,27 @@ class TestOvResolve(unittest.TestCase):
             open(os.path.join(snap, "openvino_encoder_model.xml"), "wb").close()
             got = engine.resolve_model_path("small-int8-ov", base=os.path.join(root, "snapshots"), layout="ov")
             self.assertEqual(got, snap)
+
+    def test_resolve_ov_layout_defaults_blank_env_to_npu_model(self):
+        with tempfile.TemporaryDirectory() as root:
+            snapshot = os.path.join(
+                root, "models--OpenVINO--whisper-small-int8-ov",
+                "snapshots", "abc123",
+            )
+            os.makedirs(snapshot)
+            open(os.path.join(snapshot, "openvino_encoder_model.xml"), "wb").close()
+            with mock.patch.dict(
+                os.environ, {"HF_HUB_CACHE": root}, clear=False
+            ):
+                for value in (None, "", " \t"):
+                    with self.subTest(value=value):
+                        if value is None:
+                            os.environ.pop("VOICE_INPUT_MODEL", None)
+                        else:
+                            os.environ["VOICE_INPUT_MODEL"] = value
+                        self.assertEqual(
+                            engine.resolve_model_path(layout="ov"), snapshot
+                        )
 
     def test_resolve_ov_layout_missing_actionable_error(self):
         with tempfile.TemporaryDirectory() as root:

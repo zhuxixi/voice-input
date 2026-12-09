@@ -41,6 +41,27 @@ class TestModelRegistry(unittest.TestCase):
             Path("/mapped/home/.cache/huggingface/hub"),
         )
 
+    def test_cache_root_without_home_uses_explicit_absolute_cache_purely(self):
+        with mock.patch.object(
+            Path, "home", side_effect=AssertionError("Path.home() consulted")
+        ):
+            self.assertEqual(
+                npu_engine.cache_root({"HF_HUB_CACHE": "/x"}), Path("/x")
+            )
+            self.assertEqual(
+                npu_engine.model_snapshots_base(
+                    "small-int8-ov", {"HF_HUB_CACHE": "/x"}
+                ),
+                Path("/x/models--OpenVINO--whisper-small-int8-ov/snapshots"),
+            )
+
+    def test_cache_root_without_home_or_explicit_cache_raises_clearly(self):
+        with mock.patch.object(
+            Path, "home", side_effect=AssertionError("Path.home() consulted")
+        ):
+            with self.assertRaisesRegex(ValueError, "HOME"):
+                npu_engine.cache_root({})
+
     def test_model_snapshots_base_uses_registered_organisation(self):
         env = {"HOME": "/home/test", "HF_HUB_CACHE": "/hf"}
         for alias, repository in (

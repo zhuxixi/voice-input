@@ -39,25 +39,34 @@ def model_config(alias: str) -> str:
         ) from None
 
 
-def _expand_cache_path(value: str, home: Path) -> Path:
+def _mapped_home(env: Mapping[str, str]) -> Path:
+    home = env.get("HOME")
+    if not home:
+        raise ValueError(
+            "[voice-input] HOME is required for the default or ~/ Hugging Face "
+            "cache path; set HOME or an explicit absolute HF_HUB_CACHE"
+        )
+    return Path(home)
+
+
+def _expand_cache_path(value: str, env: Mapping[str, str]) -> Path:
     if value == "~":
-        return home
+        return _mapped_home(env)
     if value.startswith("~/"):
-        return home / value[2:]
+        return _mapped_home(env) / value[2:]
     return Path(value)
 
 
 def cache_root(env: Mapping[str, str]) -> Path:
-    """Compute the HF hub cache using hub precedence and env's home directory."""
-    home = Path(env.get("HOME") or Path.home())
+    """Compute the HF hub cache solely from the supplied environment mapping."""
     if env.get("HF_HUB_CACHE"):
-        return _expand_cache_path(env["HF_HUB_CACHE"], home)
+        return _expand_cache_path(env["HF_HUB_CACHE"], env)
     if env.get("HF_HOME"):
-        return _expand_cache_path(env["HF_HOME"], home) / "hub"
+        return _expand_cache_path(env["HF_HOME"], env) / "hub"
     if env.get("XDG_CACHE_HOME"):
-        return (_expand_cache_path(env["XDG_CACHE_HOME"], home)
+        return (_expand_cache_path(env["XDG_CACHE_HOME"], env)
                 / "huggingface" / "hub")
-    return home / ".cache" / "huggingface" / "hub"
+    return _mapped_home(env) / ".cache" / "huggingface" / "hub"
 
 
 def model_snapshots_base(alias: str, env: Mapping[str, str]) -> Path:
