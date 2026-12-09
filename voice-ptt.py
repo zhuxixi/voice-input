@@ -51,7 +51,7 @@ import signal
 import vad_trim
 from archive import archive_recording, ARCHIVE_ENABLED
 from media_pause import pause_playing, resume, PAUSE_MEDIA_ENABLED
-from terms import apply_corrections_counted, load_terms, build_prompt, build_transcribe_kwargs
+from terms import apply_corrections_counted, load_terms, build_prompt, build_transcribe_kwargs, effective_terms
 from transcribe_guard import transcribe_guarded
 import gi
 
@@ -243,7 +243,7 @@ def stop_recording():
         # load_terms/build_prompt/build_transcribe_kwargs 内部已降级,这里是双保险。
         try:
             cfg = load_terms()
-            terms_list = cfg.get("terms", [])
+            terms_list = effective_terms(cfg)
             prompt = build_prompt(terms_list)
             extra_kw = build_transcribe_kwargs(cfg)
             corrections = cfg.get("corrections", {})

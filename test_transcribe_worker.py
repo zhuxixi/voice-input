@@ -477,3 +477,32 @@ class TestEchoGuard(WorkerHarness):
             self.parent.flush()
             self.assertEqual(self.read(), {"id": 1, "text": ""})
         self.assertEqual(self.records()[0]["vad"]["echo_guard"], "dropped")
+
+
+class TestActiveTermsWiring(WorkerHarness):
+    """#59 A12: the worker builds the prompt and the echo guard from effective_terms()."""
+
+    def test_active_terms_drive_prompt_and_guard(self):
+        active = os.path.join(self._tmp, "active-terms.json")
+        with open(active, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "terms": ["新词", "Z码"]}, fh)
+        with open(self.terms_path, "w", encoding="utf-8") as fh:
+            fh.write('{"terms": ["Z码", "新词", "尾词"]}')
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", active), \
+                mock.patch.object(tw, "transcribe_guarded", wraps=tw.transcribe_guarded) as guard:
+            self.start(); self.read()
+            self.parent.write(wp.encode_request(1, "/tmp/a.wav")); self.parent.flush()
+            self.assertEqual(self.read(), {"id": 1, "text": "你好"})
+        expected = ["新词", "Z码", "尾词"]                     # active order, then the rest of the pool
+        self.assertEqual(self.model.calls[0]["initial_prompt"], terms.build_prompt(expected))
+        self.assertEqual(guard.call_args.kwargs["terms"], expected)
+
+    def test_invalid_active_file_falls_back_to_pool(self):
+        active = os.path.join(self._tmp, "active-terms.json")
+        with open(active, "w", encoding="utf-8") as fh:
+            fh.write("{ broken")
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", active):
+            self.start(); self.read()
+            self.parent.write(wp.encode_request(1, "/tmp/a.wav")); self.parent.flush()
+            self.assertEqual(self.read(), {"id": 1, "text": "你好"})
+        self.assertEqual(self.model.calls[0]["initial_prompt"], terms.build_prompt(["Z码"]))

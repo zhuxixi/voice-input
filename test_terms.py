@@ -405,8 +405,14 @@ class TestCorrectionsWiring(unittest.TestCase):
         self.assertIn("transcribe_guarded(", src)
         for kw in ("prompt=prompt", "extra_kw=extra_kw", "terms=terms_list", "log="):
             self.assertIn(kw, src)
-        # the guard needs the term list itself, not just the built prompt
-        self.assertIn('terms_list = cfg.get("terms", [])', src)
+        # #59: the guard still needs the term list itself, and that list is now effective_terms(cfg)
+        self.assertIn("terms_list = effective_terms(cfg)", src)
+        self.assertNotIn('terms_list = cfg.get("terms", [])', src)
+        for name in ("transcribe_once.py", "transcribe_worker.py"):
+            with open(os.path.join(root, name), encoding="utf-8") as f:
+                other = f.read()
+            self.assertIn("terms_list = effective_terms(cfg)", other, name)
+            self.assertNotIn('terms_list = cfg.get("terms", [])', other, name)
 
 
 
