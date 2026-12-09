@@ -10,6 +10,8 @@ archive.py (terms.py never imports this module). Every expected failure is a Ref
 
 import hashlib
 import json
+import os
+import sys
 from datetime import datetime, timedelta
 
 import terms
@@ -156,3 +158,38 @@ def select_terms(pool: list[str], pinned: list[str], ranked: list[str],
     chosen_cf = {t.casefold() for t in ordered}
     ordered += [p for p in pool if p.casefold() not in chosen_cf]
     return fill_terms(ordered, token_count)
+
+
+def _fsync_dir(path: str) -> None:
+    """best-effort fsync of a directory entry (same idea as archive._fsync_dir)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        print(f"[active-terms] fsync dir {path} failed (non-fatal): {e}", file=sys.stderr)
+
+
+def write_active_terms(path: str, state: dict) -> None:
+    """Atomic replace: same-dir temp file -> flush+fsync -> os.replace -> fsync dir.
+    archive.py only has flush/fsync precedents; the rename-based atomic swap is new in #59.
+    On any failure the temp file is removed and the previous file is untouched."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = os.path.join(directory, f".{os.path.basename(path)}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(directory)

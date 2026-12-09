@@ -8,8 +8,10 @@ import shutil
 import tempfile
 import unittest
 from datetime import datetime, timedelta
+from unittest import mock
 
 import active_terms as at
+import terms
 
 
 def _rec(ts, raw="你好", final=None):
@@ -22,8 +24,8 @@ class _Tmp(unittest.TestCase):
         self._tmp = tempfile.mkdtemp(prefix="vi-at-")
         self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
 
-    def path(self, name):
-        return os.path.join(self._tmp, name)
+    def path(self, *names):
+        return os.path.join(self._tmp, *names)
 
 
 class TestWindow(_Tmp):
@@ -178,3 +180,32 @@ class TestSelectTerms(unittest.TestCase):
             kept, tokens, est = at.select_terms(POOL, [], ["zima"], token_count=lambda p: None)
         self.assertEqual(kept[0], "zima")
         self.assertTrue(est)
+
+
+class TestWriteActiveTerms(_Tmp):
+    STATE = {"version": 1, "generated_at": "2026-12-09T12:00:00+08:00", "provider": "deepseek", "model": "m",
+             "tokens": 10, "estimated": False, "terms": ["zima", "jfox"], "fingerprint": "sha256:abc",
+             "window": {"hours": 24, "records": 3, "from": "a", "to": "b"}}
+
+    def test_round_trips_through_terms_loader(self):
+        p = self.path("nested", "active-terms.json")
+        at.write_active_terms(p, self.STATE)
+        self.assertEqual(terms.load_active_terms(p), ["zima", "jfox"])
+        self.assertEqual(at.read_json(p)["model"], "m")
+
+    def test_replaces_existing_and_leaves_no_temp_file(self):
+        p = self.path("active-terms.json")
+        at.write_active_terms(p, self.STATE)
+        at.write_active_terms(p, {**self.STATE, "terms": ["new"]})
+        self.assertEqual(terms.load_active_terms(p), ["new"])
+        self.assertEqual(os.listdir(self._tmp), ["active-terms.json"])
+
+    def test_failed_replace_keeps_old_bytes_and_removes_temp(self):
+        p = self.path("active-terms.json")
+        at.write_active_terms(p, self.STATE)
+        before = open(p, "rb").read()
+        with mock.patch.object(at.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                at.write_active_terms(p, {**self.STATE, "terms": ["new"]})
+        self.assertEqual(open(p, "rb").read(), before)
+        self.assertEqual(os.listdir(self._tmp), ["active-terms.json"])
