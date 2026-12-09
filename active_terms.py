@@ -15,6 +15,8 @@ import socket
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 import terms
@@ -233,3 +235,93 @@ def call_llm(messages: list[dict], *, base_url: str, model: str, api_key: str, t
     if not isinstance(content, str):
         raise RefreshError("bad response shape")
     return content
+
+
+@dataclass
+class RefreshResult:
+    status: str                       # "refreshed" | "unchanged" | "no-input" | "failed"
+    reason: str = ""
+    kept: list = field(default_factory=list)
+    tokens: int | None = None
+    estimated: bool = False
+    records: int = 0
+    fingerprint: str = ""
+    pinned_dropped: int = 0
+
+
+def _invalid_output_reason(content) -> str:
+    if not isinstance(content, str) or not content.strip():
+        return "blank"
+    try:
+        obj = json.loads(content)
+    except Exception:
+        return "not json"
+    return "bad shape" if not (isinstance(obj, dict) and isinstance(obj.get("ranked"), list)) else "no pool terms"
+
+
+def refresh(index_path: str, terms_path: str, active_path: str, *, now: datetime | None = None,
+            llm: Callable[..., str] = call_llm, token_count=_token_count,
+            log: Callable[[str], None] | None = None, env: Mapping[str, str] | None = None) -> RefreshResult:
+    """执行一次刷新。预期失败返回 RefreshResult("failed", reason)，保留原活动词表文件。"""
+    log = log or (lambda msg: print(msg, file=sys.stderr))
+    env = os.environ if env is None else env
+    now = now or datetime.now()
+    base_url = env.get(ENV_BASE_URL) or DEFAULT_BASE_URL
+    model = env.get(ENV_MODEL) or DEFAULT_MODEL
+    provider = env.get(ENV_PROVIDER) or PROVIDER_LABEL
+
+    def _fail(reason: str) -> RefreshResult:
+        log(f"[active-terms] refresh failed ({reason}); keeping previous active list")
+        return RefreshResult("failed", reason)
+
+    cfg = terms.load_terms(terms_path)
+    pinned = terms.pinned_terms_of(cfg)
+    pool = terms.merge_pool(cfg)
+    if not pool:
+        log("[active-terms] no-input (empty pool)")
+        return RefreshResult("no-input", "empty pool")
+    records = load_archive_window(index_path, now)
+    if not records:
+        log("[active-terms] no records in last 24h")
+        return RefreshResult("no-input", "no records in last 24h")
+    fp = fingerprint(records, pool, model=model, base_url=base_url)
+    if not needs_refresh(read_json(active_path), fp):
+        log("[active-terms] unchanged (fingerprint match)")
+        return RefreshResult("unchanged", fingerprint=fp)
+    api_key = env.get(ENV_API_KEY, "")
+    if not api_key:                                   # key is read only after the fingerprint check
+        return _fail("missing " + ENV_API_KEY)
+    try:
+        content = llm(build_messages(pool, pinned, records), base_url=base_url, model=model, api_key=api_key)
+    except RefreshError as e:
+        return _fail(str(e))
+    ranked = parse_ranked(content, pool)
+    if ranked is None:
+        return _fail(f"invalid model output ({_invalid_output_reason(content)})")
+    if not ranked:
+        return _fail("model returned no usable terms")
+    kept, tokens, estimated = select_terms(pool, pinned, ranked, token_count)
+    kept_cf = {k.casefold() for k in kept}
+    dropped = [p for p in pinned if p.casefold() not in kept_cf]
+    if dropped:
+        log(f"[active-terms] pinned terms exceed budget: {len(dropped)} dropped")
+    state = {
+        "version": terms.ACTIVE_TERMS_VERSION,
+        "generated_at": now.astimezone().isoformat(timespec="seconds"),
+        "provider": provider,
+        "model": model,
+        "tokens": tokens,
+        "estimated": bool(estimated),
+        "terms": kept,
+        "fingerprint": fp,
+        "window": {"hours": WINDOW_HOURS, "records": len(records),
+                   "from": records[0]["ts"], "to": records[-1]["ts"]},
+    }
+    try:
+        write_active_terms(active_path, state)
+    except OSError as e:
+        return _fail(f"write failed: {type(e).__name__}")
+    log(f"[active-terms] refreshed: {len(kept)} terms, ~{tokens}/{terms.MAX_PROMPT_TOKENS} tokens "
+        f"({'estimated' if estimated else 'exact'}), model={model}, records={len(records)}, fp={fp[7:19]}")
+    return RefreshResult("refreshed", kept=kept, tokens=tokens, estimated=bool(estimated),
+                         records=len(records), fingerprint=fp, pinned_dropped=len(dropped))

@@ -10,6 +10,7 @@ import threading
 import unittest
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from unittest import mock
 
 import active_terms as at
@@ -294,3 +295,135 @@ class TestCallLlm(unittest.TestCase):
         with self.assertRaises(at.RefreshError) as cm:
             at.call_llm([], base_url="http://127.0.0.1:9", model="m", api_key="k", timeout=2)
         self.assertEqual(str(cm.exception), "network error")
+
+
+class TestRefresh(_Tmp):
+    KEY = {"VOICE_INPUT_LLM_API_KEY": "sk-test"}
+
+    def setUp(self):
+        super().setUp()
+        self.index = self._index([_rec("2026-12-09T11:00:00", "我用 WizTerm"), _rec("2026-12-09T11:30:00", "跑 pjob")])
+        self.terms_path = self._terms(["WezTerm", "pjob", "zima", "jfox"])
+        self.active = self.path("active-terms.json")
+        self.env = dict(self.KEY)
+        self.logs = []
+
+    def _index(self, recs):
+        p = self.path("index.jsonl")
+        with open(p, "w", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        return p
+
+    def _append_record(self, ts, raw):
+        with open(self.index, "a", encoding="utf-8") as f:
+            f.write(json.dumps(_rec(ts, raw), ensure_ascii=False) + "\n")
+
+    def _terms(self, words, pinned=()):
+        p = self.path("terms.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"terms": words, "pinned_terms": list(pinned), "hotwords": None, "corrections": {}}, f)
+        return p
+
+    def _run(self, llm, **kw):
+        index = kw.pop("index_path", self.index)
+        args = dict(now=datetime(2026, 12, 9, 12, 0, 0), llm=llm, token_count=lambda p: 10,
+                    log=self.logs.append, env=self.env)
+        args.update(kw)
+        return at.refresh(index, self.terms_path, self.active, **args)
+
+    def test_refreshed_writes_expected_state(self):
+        res = self._run(lambda msgs, **kw: '{"ranked": ["pjob", "WezTerm"]}')
+        self.assertEqual(res.status, "refreshed")
+        state = at.read_json(self.active)
+        self.assertEqual(state["version"], terms.ACTIVE_TERMS_VERSION)
+        self.assertEqual(state["terms"], ["pjob", "WezTerm", "zima", "jfox"])
+        self.assertEqual(state["provider"], "deepseek")
+        self.assertEqual(state["model"], "deepseek-flash")
+        self.assertEqual(state["window"]["records"], 2)
+        self.assertEqual(state["fingerprint"], res.fingerprint)
+        self.assertTrue(any("refreshed: 4 terms" in line for line in self.logs))
+
+    def test_unchanged_skips_llm_and_leaves_file_bytes(self):
+        self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
+        before = Path(self.active).read_bytes()
+        calls = []
+        res = self._run(lambda msgs, **kw: calls.append(1) or '{"ranked": ["pjob"]}')
+        self.assertEqual(res.status, "unchanged")
+        self.assertEqual(calls, [])
+        self.assertEqual(Path(self.active).read_bytes(), before)
+
+    def test_unchanged_without_api_key_proves_key_is_read_after_fingerprint(self):
+        self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
+        self.env = {}                                   # no key at all
+        res = self._run(lambda msgs, **kw: self.fail("llm must not be called"))
+        self.assertEqual(res.status, "unchanged")
+
+    def test_no_records_and_empty_pool_never_call_llm(self):
+        res = self._run(lambda msgs, **kw: self.fail("llm"), index_path=self.path("missing.jsonl"))
+        self.assertEqual((res.status, res.reason), ("no-input", "no records in last 24h"))
+        self.terms_path = self._terms([])
+        res = self._run(lambda msgs, **kw: self.fail("llm"))
+        self.assertEqual(res.reason, "empty pool")
+        self.assertFalse(os.path.exists(self.active))
+
+    def test_llm_error_keeps_previous_file(self):
+        self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
+        before = Path(self.active).read_bytes()
+        self._append_record("2026-12-09T11:40:00", "new record")
+
+        def boom(msgs, **kw):
+            raise at.RefreshError("http 401")
+        res = self._run(boom)
+        self.assertEqual((res.status, res.reason), ("failed", "http 401"))
+        self.assertEqual(Path(self.active).read_bytes(), before)
+        self.assertTrue(any("refresh failed (http 401)" in line for line in self.logs))
+
+    def test_blank_or_invalid_output_keeps_previous_file(self):
+        self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
+        before = Path(self.active).read_bytes()
+        for i, bad in enumerate(("", "   ", "not json", '{"ranked": "x"}', '{"ranked": ["outside"]}')):
+            with self.subTest(bad=bad):
+                self._append_record(f"2026-12-09T11:40:{i:02d}", "new record")
+                res = self._run(lambda msgs, **kw: bad)
+                self.assertEqual(res.status, "failed")
+                self.assertEqual(Path(self.active).read_bytes(), before)
+
+    def test_missing_key_with_changed_input_fails_before_llm(self):
+        self.env = {}
+        res = self._run(lambda msgs, **kw: self.fail("llm must not be called"))
+        self.assertEqual((res.status, res.reason), ("failed", "missing VOICE_INPUT_LLM_API_KEY"))
+        self.assertFalse(os.path.exists(self.active))
+
+    def test_corrupt_previous_state_self_heals(self):
+        with open(self.active, "w", encoding="utf-8") as f:
+            f.write("{ broken")
+        res = self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
+        self.assertEqual(res.status, "refreshed")
+        self.assertEqual(terms.load_active_terms(self.active)[0], "pjob")
+
+    def test_pinned_overflow_logs_one_warning_and_still_writes(self):  # Review Focus 4
+        self.terms_path = self._terms(["a", "b", "c"], pinned=["a", "b", "c"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            res = self._run(lambda msgs, **kw: '{"ranked": ["a"]}', token_count=lambda p: 200 if p.count("、") + 1 <= 2 else 201)
+        self.assertEqual(res.status, "refreshed")
+        self.assertEqual(res.pinned_dropped, 1)
+        self.assertEqual(sum("pinned terms exceed budget: 1 dropped" in line for line in self.logs), 1)
+        self.assertEqual(at.read_json(self.active)["terms"], ["a", "b"])
+
+    def test_write_failure_is_failed_and_keeps_previous_file(self):
+        self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
+        before = Path(self.active).read_bytes()
+        self._append_record("2026-12-09T11:40:00", "new record")
+        with mock.patch.object(at.os, "replace", side_effect=OSError("disk full")):
+            res = self._run(lambda msgs, **kw: '{"ranked": ["zima"]}')
+        self.assertEqual((res.status, res.reason), ("failed", "write failed: OSError"))
+        self.assertEqual(Path(self.active).read_bytes(), before)
+
+    def test_logs_never_contain_transcript_text_or_key(self):
+        self._run(lambda msgs, **kw: '{"ranked": ["pjob"]}')
+        joined = "\n".join(self.logs)
+        self.assertNotIn("WizTerm", joined)        # transcript text (raw) — "WezTerm" pool word may appear only via counts
+        self.assertNotIn("跑 pjob", joined)
+        self.assertNotIn("sk-test", joined)
+        self.assertNotIn("WezTerm", joined)
