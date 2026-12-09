@@ -13,6 +13,16 @@ import terms
 import manage_terms as mt
 
 
+def setUpModule():
+    """Give tests a missing active-terms file by default."""
+    temp_dir = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(temp_dir.cleanup)
+    patcher = mock.patch.object(terms, "ACTIVE_TERMS_PATH",
+                                os.path.join(temp_dir.name, "vi-manage-terms-no-active.json"))
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class TestReport(unittest.TestCase):
     def _run(self, words, kept, tokens, estimated):
         cfg = {"terms": words, "hotwords": None, "corrections": {}}
