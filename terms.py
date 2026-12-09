@@ -133,7 +133,7 @@ def _warn_active_invalid(reason: str) -> None:
               file=sys.stderr)
 
 
-def load_active_terms(path: str = None):
+def load_active_terms(path: str | None = None) -> list[str] | None:
     """Read the active-list state file -> word list, or None when missing/invalid. Never raises (#59 D2).
 
     Invalid = unreadable / non-UTF-8 / bad JSON / top level not a dict / version mismatch /
@@ -142,7 +142,7 @@ def load_active_terms(path: str = None):
     time (so tests can patch the module attribute).
     """
     try:
-        with open(path or ACTIVE_TERMS_PATH, encoding="utf-8") as f:
+        with open(path if path is not None else ACTIVE_TERMS_PATH, encoding="utf-8") as f:
             state = json.load(f)
     except FileNotFoundError:
         return None

@@ -754,6 +754,15 @@ class TestLoadActiveTerms(unittest.TestCase):
         with mock.patch.object(terms, "ACTIVE_TERMS_PATH", p):
             self.assertEqual(terms.load_active_terms(), ["zima", "JFOX"])
 
+    def test_empty_string_path_is_not_default(self):
+        # explicit "" is a path, not "no path": must not fall back to the default file
+        p = self._write(self._valid())
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", p):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(terms.load_active_terms(""))
+        self.assertEqual(err.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()
