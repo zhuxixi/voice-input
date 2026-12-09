@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -477,3 +478,30 @@ class TestCli(_Tmp):
                 out = io.StringIO()
                 self.assertEqual(at.cmd_status(path, out=out), 0)
                 self.assertEqual(out.getvalue(), "active-terms: invalid\n")
+
+
+class TestSystemdUnits(unittest.TestCase):
+    REPO = os.path.dirname(os.path.abspath(__file__))
+
+    def _read(self, name):
+        with open(os.path.join(self.REPO, "contrib", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_service_keys(self):
+        svc = self._read("voice-active-terms.service")
+        for key in ("Type=oneshot", "EnvironmentFile=-%h/.config/voice-input/active-terms.env",
+                    "ExecStart=%h/work/git-repo/voice-input/venv/bin/python3 "
+                    "%h/work/git-repo/voice-input/active_terms.py refresh", "TimeoutStartSec=180", "Nice=10"):
+            self.assertIn(key, svc)
+
+    def test_timer_keys(self):
+        timer = self._read("voice-active-terms.timer")
+        for key in ("OnCalendar=*-*-* *:00,30:00", "Persistent=false", "Unit=voice-active-terms.service",
+                    "WantedBy=timers.target"):
+            self.assertIn(key, timer)
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze not installed")
+    def test_calendar_expression_parses(self):
+        p = subprocess.run(["systemd-analyze", "calendar", "*-*-* *:00,30:00"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(":", p.stdout)

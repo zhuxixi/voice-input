@@ -1,0 +1,12 @@
+[Unit]
+Description=Run voice-input active hotword refresh every 30 minutes
+
+[Timer]
+# Persistent=false on purpose: a boot/wake catch-up run would hit the network before it is up
+# (lesson from the OmniBook arch-auto-update timer); a missed tick just waits for the next half hour.
+OnCalendar=*-*-* *:00,30:00
+Persistent=false
+Unit=voice-active-terms.service
+
+[Install]
+WantedBy=timers.target
