@@ -679,7 +679,7 @@ class TestTranscribeOnceTerms(unittest.TestCase):
     REPO = os.path.dirname(os.path.realpath(__file__))
     VENV_PY = os.path.join(REPO, "venv", "bin", "python3")
 
-    def _run_main(self, terms_path: str, active_path: str = None):
+    def _run_main(self, terms_path: str, active_path: str | None = None):
         """干净子进程跑 main():patch build_model 为记录型假模型,打印标记行。"""
         code = (
             "import io, os, sys, types, contextlib\n"

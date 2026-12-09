@@ -258,7 +258,7 @@ def _invalid_output_reason(content) -> str:
         obj = json.loads(content)
     except Exception:
         return "not json"
-    return "bad shape" if not (isinstance(obj, dict) and isinstance(obj.get("ranked"), list)) else "no pool terms"
+    return "bad shape"
 
 
 def refresh(index_path: str, terms_path: str, active_path: str, *, now: datetime | None = None,

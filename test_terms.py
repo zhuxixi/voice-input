@@ -745,7 +745,10 @@ class TestLoadActiveTerms(unittest.TestCase):
                 self.assertIn("active-terms.json invalid", err.getvalue())
 
     def test_non_utf8_returns_none(self):
-        self.assertIsNone(terms.load_active_terms(self._write(b"\xff\xfe{", binary=True)))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(terms.load_active_terms(self._write(b"\xff\xfe{", binary=True)))
+        self.assertIn("active-terms.json invalid", err.getvalue())
 
     def test_warns_once_per_process(self):
         p = self._write("{ not json")

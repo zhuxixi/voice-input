@@ -207,11 +207,11 @@ class TestWriteActiveTerms(_Tmp):
     def test_failed_replace_keeps_old_bytes_and_removes_temp(self):
         p = self.path("active-terms.json")
         at.write_active_terms(p, self.STATE)
-        before = open(p, "rb").read()
+        before = Path(p).read_bytes()
         with mock.patch.object(at.os, "replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 at.write_active_terms(p, {**self.STATE, "terms": ["new"]})
-        self.assertEqual(open(p, "rb").read(), before)
+        self.assertEqual(Path(p).read_bytes(), before)
         self.assertEqual(os.listdir(self._tmp), ["active-terms.json"])
 
 
