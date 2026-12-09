@@ -3,8 +3,9 @@
 
 Capacity is the token budget (terms.MAX_PROMPT_TOKENS), not a word count:
 this script reports what terms.effective_terms() would feed to Whisper
-(active words still in the pool in active order — the refresher puts pinned
-first — then the rest of terms.json with pinned first),
+(pinned terms still in the pool first, in config order, applied at read
+time; then the active list's words still in the pool, in active order,
+excluding pinned; then the rest of terms.json),
 so the script and the runtime can never disagree about the limit (#50 D4).
 
 Commands: add, list, remove. Standard library only; `terms.json` is re-read on
@@ -149,9 +150,10 @@ def effective_words(cfg: dict) -> tuple[list[str], set[str], set[str]]:
 def report(cfg: dict) -> None:
     """容量报告: 词数 + 预算占用 (#50 D4 / #59 R4-G1)。
 
-    Follow effective_terms() order: active words still in the pool in active
-    order (the refresher puts pinned first), then the rest of terms.json with
-    pinned first.
+    Follow effective_terms() order: pinned terms still in the pool first
+    (config order, applied at read time), then the active list's words
+    still in the pool (active order, excluding pinned), then the rest of
+    terms.json.
     """
     ordered, pinned_cf, _active_cf = effective_words(cfg)
     _report_ordered(ordered, pinned_cf)
