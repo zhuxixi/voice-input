@@ -160,6 +160,29 @@ def load_active_terms(path: str | None = None) -> list[str] | None:
     return _dedupe_words(raw)
 
 
+def effective_terms(cfg: dict, active_loader=None) -> list:
+    """What the transcription side feeds to build_prompt and the echo guard (#59 D3).
+
+    Order = active words that are still in the pool (active order) + the rest of the pool (config
+    order). Missing/invalid active list -> the pool. Never raises: any exception degrades to
+    cfg["terms"].
+    """
+    try:
+        pool = merge_pool(cfg)
+        active = (active_loader or load_active_terms)()
+        if active is None:
+            return pool
+        pool_cf = {t.casefold() for t in pool}
+        in_pool = [a for a in active if a.casefold() in pool_cf]
+        active_cf = {a.casefold() for a in in_pool}
+        rest = [p for p in pool if p.casefold() not in active_cf]
+        return in_pool + rest
+    except Exception as e:
+        print(f"[voice-input] effective_terms failed, degrade to terms.json: {e}", file=sys.stderr)
+        src = cfg.get("terms", []) if isinstance(cfg, dict) else []
+        return _dedupe_words(src)
+
+
 def apply_corrections_counted(text, corrections):
     """确定性替换,返回 (新文本, 替换次数)。spec D1。
 

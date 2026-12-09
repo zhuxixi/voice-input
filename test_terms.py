@@ -764,5 +764,54 @@ class TestLoadActiveTerms(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
 
 
+class TestEffectiveTerms(unittest.TestCase):
+    """#59 A3: active words (still in pool) first, rest of pool appended; fallbacks never raise."""
+
+    def setUp(self):
+        terms._ACTIVE_TERMS_STATE["warned"] = False
+        self.addCleanup(terms._ACTIVE_TERMS_STATE.__setitem__, "warned", False)
+        self.cfg = {"terms": ["a", "b", "c", "d"], "pinned_terms": [], "hotwords": None, "corrections": {}}
+
+    def test_active_order_then_rest_of_pool(self):
+        self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: ["c", "a"]),
+                         ["c", "a", "b", "d"])
+
+    def test_stale_active_word_is_dropped_and_rest_appended(self):  # Review Focus 1
+        self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: ["gone", "D"]),
+                         ["D", "a", "b", "c"])
+
+    def test_none_active_gives_pool_with_pinned_first(self):
+        self.cfg["pinned_terms"] = ["d"]
+        self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: None), ["d", "a", "b", "c"])
+
+    def test_loader_exception_degrades_to_terms_list(self):
+        def boom():
+            raise RuntimeError("x")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(terms.effective_terms(self.cfg, active_loader=boom), ["a", "b", "c", "d"])
+        self.assertIn("effective_terms failed", err.getvalue())
+
+    def test_degraded_terms_json_with_active_file_gives_no_prompt(self):  # Review Focus 5
+        with contextlib.redirect_stderr(io.StringIO()):
+            degraded = terms.load_terms("/nonexistent/path/terms.json")
+        self.assertEqual(terms.effective_terms(degraded, active_loader=lambda: ["zima"]), [])
+
+    def test_invalid_file_warns_once_via_default_loader(self):
+        tmp = tempfile.mkdtemp(prefix="vi-eff-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        p = os.path.join(tmp, "active-terms.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("{ broken")
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", p):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                first = terms.effective_terms(self.cfg)
+                second = terms.effective_terms(self.cfg)
+        self.assertEqual(first, ["a", "b", "c", "d"])
+        self.assertEqual(second, first)
+        self.assertEqual(err.getvalue().count("active-terms.json invalid"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
