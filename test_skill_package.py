@@ -63,7 +63,7 @@ class TestReadmeSync(unittest.TestCase):
         for path in READMES:
             text = _read(path)
             self.assertIn("test_skill_package", text, path)
-            self.assertRegex(text, r"14 modules|14 个模块", path)
+            self.assertRegex(text, r"15 modules|15 个模块", path)
 
 
 class TestSkillMarkdown(unittest.TestCase):

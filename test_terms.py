@@ -1,10 +1,13 @@
+import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 import unittest.mock as _mock
+from unittest import mock
 
 import terms
 from terms import DEFAULT_TERMS_PATH, load_terms, build_prompt, build_transcribe_kwargs
@@ -14,7 +17,7 @@ class TestLoadTerms(unittest.TestCase):
     def test_missing_file_returns_empty_no_raise(self):
         # 文件不存在 -> 空配置,不抛
         cfg = load_terms("/nonexistent/path/terms.json")
-        self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}})
+        self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []})
 
     def test_invalid_json_returns_empty_no_raise(self):
         # JSON 错 -> 空配置,不抛
@@ -23,7 +26,7 @@ class TestLoadTerms(unittest.TestCase):
             path = f.name
         try:
             cfg = load_terms(path)
-            self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}})
+            self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []})
         finally:
             os.unlink(path)
 
@@ -34,7 +37,7 @@ class TestLoadTerms(unittest.TestCase):
             path = f.name
         try:
             cfg = load_terms(path)
-            self.assertEqual(cfg, {"terms": ["zima", "jfox"], "hotwords": None, "corrections": {}})
+            self.assertEqual(cfg, {"terms": ["zima", "jfox"], "hotwords": None, "corrections": {}, "pinned_terms": []})
         finally:
             os.unlink(path)
 
@@ -159,7 +162,7 @@ class TestLoadTermsRobustness(unittest.TestCase):
         # JSON 顶层非 dict(裸数组) -> load_terms 降级空配置
         path = self._with_content(b"[1,2,3]")
         try:
-            self.assertEqual(load_terms(path), {"terms": [], "hotwords": None, "corrections": {}})
+            self.assertEqual(load_terms(path), {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []})
         finally:
             os.unlink(path)
 
@@ -167,7 +170,7 @@ class TestLoadTermsRobustness(unittest.TestCase):
         # 非 UTF-8 字节 -> UnicodeDecodeError 被兜底 -> 降级
         path = self._with_content(b"\xff\xfe\x00{")
         try:
-            self.assertEqual(load_terms(path), {"terms": [], "hotwords": None, "corrections": {}})
+            self.assertEqual(load_terms(path), {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []})
         finally:
             os.unlink(path)
 
@@ -402,8 +405,14 @@ class TestCorrectionsWiring(unittest.TestCase):
         self.assertIn("transcribe_guarded(", src)
         for kw in ("prompt=prompt", "extra_kw=extra_kw", "terms=terms_list", "log="):
             self.assertIn(kw, src)
-        # the guard needs the term list itself, not just the built prompt
-        self.assertIn('terms_list = cfg.get("terms", [])', src)
+        # #59: the guard still needs the term list itself, and that list is now effective_terms(cfg)
+        self.assertIn("terms_list = effective_terms(cfg)", src)
+        self.assertNotIn('terms_list = cfg.get("terms", [])', src)
+        for name in ("transcribe_once.py", "transcribe_worker.py"):
+            with open(os.path.join(root, name), encoding="utf-8") as f:
+                other = f.read()
+            self.assertIn("terms_list = effective_terms(cfg)", other, name)
+            self.assertNotIn('terms_list = cfg.get("terms", [])', other, name)
 
 
 
@@ -662,6 +671,160 @@ class TestDocsAndConstants(unittest.TestCase):
     def test_readme_testing_command_lists_manage_terms(self):
         for name in ("README.md", "README.zh-CN.md"):
             self.assertIn("test_manage_terms", self._read(name), msg=name)
+
+
+class TestMergePool(unittest.TestCase):
+    """#59 A1: pinned_terms_of / merge_pool are pure, order-preserving, never raise."""
+
+    def test_pinned_first_then_terms_casefold_dedup(self):
+        cfg = {"pinned_terms": ["Zima", "jfox"], "terms": ["zima", "Claude", "JFOX", "Claude Code"]}
+        self.assertEqual(terms.merge_pool(cfg), ["Zima", "jfox", "Claude", "Claude Code"])
+
+    def test_pinned_non_list_or_missing_is_empty(self):
+        self.assertEqual(terms.pinned_terms_of({"pinned_terms": "zima"}), [])
+        self.assertEqual(terms.pinned_terms_of({}), [])
+        self.assertEqual(terms.merge_pool({"terms": ["a", "A"]}), ["a"])
+
+    def test_non_str_and_blank_elements_are_dropped(self):
+        cfg = {"pinned_terms": ["  ", None, 3], "terms": [" x ", "", "y"]}
+        self.assertEqual(terms.pinned_terms_of(cfg), ["3"])
+        self.assertEqual(terms.merge_pool(cfg), ["3", "x", "y"])
+
+    def test_non_dict_cfg_gives_empty(self):
+        self.assertEqual(terms.merge_pool(None), [])
+        self.assertEqual(terms.merge_pool(["zima"]), [])
+
+    def test_load_terms_defaults_pinned_terms(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "t.json")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write('{"terms": ["a"]}')
+            cfg = terms.load_terms(p)
+        self.assertEqual(cfg["pinned_terms"], [])
+
+
+class TestLoadActiveTerms(unittest.TestCase):
+    """#59 A2: valid -> list; seven invalid shapes -> None; warn once per process; never raises."""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="vi-active-")
+        self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
+        terms._ACTIVE_TERMS_STATE["warned"] = False
+        self.addCleanup(terms._ACTIVE_TERMS_STATE.__setitem__, "warned", False)
+
+    def _write(self, content, binary=False):
+        p = os.path.join(self._tmp, "active-terms.json")
+        with open(p, "wb" if binary else "w", encoding=None if binary else "utf-8") as f:
+            f.write(content)
+        return p
+
+    def _valid(self):
+        return json.dumps({"version": 1, "terms": ["zima", "JFOX", "jfox ", "jfox"]})
+
+    def test_valid_returns_stripped_deduped_list(self):
+        self.assertEqual(terms.load_active_terms(self._write(self._valid())), ["zima", "JFOX"])
+
+    def test_missing_file_is_silent_none(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(terms.load_active_terms(os.path.join(self._tmp, "nope.json")))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_invalid_shapes_return_none(self):
+        bad = ["{ not json", "[1, 2]", json.dumps({"version": 2, "terms": ["a"]}),
+               json.dumps({"terms": ["a"]}), json.dumps({"version": 1, "terms": []}),
+               json.dumps({"version": 1, "terms": ["  "]}), json.dumps({"version": 1, "terms": "a"}),
+               json.dumps({"version": 1, "terms": ["a", 3]})]
+        for content in bad:
+            with self.subTest(content=content):
+                # warn-once is per process; reset so each shape is checked for its own warning line
+                terms._ACTIVE_TERMS_STATE["warned"] = False
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertIsNone(terms.load_active_terms(self._write(content)))
+                self.assertIn("active-terms.json invalid", err.getvalue())
+
+    def test_non_utf8_returns_none(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(terms.load_active_terms(self._write(b"\xff\xfe{", binary=True)))
+        self.assertIn("active-terms.json invalid", err.getvalue())
+
+    def test_warns_once_per_process(self):
+        p = self._write("{ not json")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            terms.load_active_terms(p)
+            terms.load_active_terms(p)
+        self.assertEqual(err.getvalue().count("active-terms.json invalid"), 1)
+
+    def test_default_path_is_module_attribute_read_at_call_time(self):
+        p = self._write(self._valid())
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", p):
+            self.assertEqual(terms.load_active_terms(), ["zima", "JFOX"])
+
+    def test_empty_string_path_is_not_default(self):
+        # explicit "" is a path, not "no path": must not fall back to the default file
+        p = self._write(self._valid())
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", p):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(terms.load_active_terms(""))
+        self.assertEqual(err.getvalue(), "")
+
+
+class TestEffectiveTerms(unittest.TestCase):
+    """#59 A3: active words (still in pool) first, rest of pool appended; fallbacks never raise."""
+
+    def setUp(self):
+        terms._ACTIVE_TERMS_STATE["warned"] = False
+        self.addCleanup(terms._ACTIVE_TERMS_STATE.__setitem__, "warned", False)
+        self.cfg = {"terms": ["a", "b", "c", "d"], "pinned_terms": [], "hotwords": None, "corrections": {}}
+
+    def test_active_order_then_rest_of_pool(self):
+        self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: ["c", "a"]),
+                         ["c", "a", "b", "d"])
+
+    def test_pinned_lifted_at_read_time(self):
+        self.cfg["pinned_terms"] = ["d"]
+        self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: ["c", "a"]),
+                         ["d", "c", "a", "b"])
+
+    def test_stale_active_word_is_dropped_and_rest_appended(self):  # Review Focus 1
+        self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: ["gone", "D"]),
+                         ["D", "a", "b", "c"])
+
+    def test_none_active_gives_pool_with_pinned_first(self):
+        self.cfg["pinned_terms"] = ["d"]
+        self.assertEqual(terms.effective_terms(self.cfg, active_loader=lambda: None), ["d", "a", "b", "c"])
+
+    def test_loader_exception_degrades_to_terms_list(self):
+        def boom():
+            raise RuntimeError("x")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(terms.effective_terms(self.cfg, active_loader=boom), ["a", "b", "c", "d"])
+        self.assertIn("effective_terms failed", err.getvalue())
+
+    def test_degraded_terms_json_with_active_file_gives_no_prompt(self):  # Review Focus 5
+        with contextlib.redirect_stderr(io.StringIO()):
+            degraded = terms.load_terms("/nonexistent/path/terms.json")
+        self.assertEqual(terms.effective_terms(degraded, active_loader=lambda: ["zima"]), [])
+
+    def test_invalid_file_warns_once_via_default_loader(self):
+        tmp = tempfile.mkdtemp(prefix="vi-eff-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        p = os.path.join(tmp, "active-terms.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("{ broken")
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", p):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                first = terms.effective_terms(self.cfg)
+                second = terms.effective_terms(self.cfg)
+        self.assertEqual(first, ["a", "b", "c", "d"])
+        self.assertEqual(second, first)
+        self.assertEqual(err.getvalue().count("active-terms.json invalid"), 1)
 
 
 if __name__ == "__main__":

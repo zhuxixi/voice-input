@@ -2,13 +2,25 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "contrib"))
+import terms
 import manage_terms as mt
+
+
+def setUpModule():
+    """Give tests a missing active-terms file by default."""
+    temp_dir = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(temp_dir.cleanup)
+    patcher = mock.patch.object(terms, "ACTIVE_TERMS_PATH",
+                                os.path.join(temp_dir.name, "vi-manage-terms-no-active.json"))
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class TestReport(unittest.TestCase):
@@ -415,3 +427,63 @@ class TestMainReexec(unittest.TestCase):
             env = os.environ.get(mt.REEXEC_ENV)
         self.assertIsNone(env)
         self.assertIn("re-exec failed", err.getvalue())
+
+
+class TestEffectiveOrder(unittest.TestCase):
+    """#59 A17 / R4-G1: report() and list speak the runtime order (pinned -> active -> rest of pool)."""
+
+    def _cfg(self, words, pinned=()):
+        return {"terms": words, "pinned_terms": list(pinned), "hotwords": None, "corrections": {}}
+
+    def _run_list(self, cfg, kept):
+        """cmd_list with a fake fill_terms that keeps exactly `kept` words (budget stand-in)."""
+        def fake_fill(words, token_count=None):
+            return list(words[:kept]), 100, False
+        with mock.patch.object(mt, "fill_terms", side_effect=fake_fill), \
+                mock.patch.object(mt, "probe_status", return_value={"ok": True, "reason": "", "path": None, "engine": "", "model": ""}), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            mt.cmd_list(cfg)
+        return out.getvalue()
+
+    def test_active_word_is_promoted_and_labelled(self):
+        cfg = self._cfg(["w0", "w1", "w2", "w3", "w4"])
+        active = tempfile.mkdtemp(prefix="vi-mt-")
+        self.addCleanup(shutil.rmtree, active, ignore_errors=True)
+        p = os.path.join(active, "active-terms.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "terms": ["w4"]}, f)
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", p):
+            text = self._run_list(cfg, kept=2)
+        lines = [l for l in text.splitlines() if l.strip()[:1].isdigit()]
+        self.assertEqual(len(lines), 5)                         # same count as the pool
+        self.assertTrue(lines[0].endswith("w4 (active)"), lines[0])
+        self.assertIn("kept 2/5", text)
+        self.assertIn("term #3 onward (3 word(s)) is NOT fed", text)
+
+    def test_pinned_words_come_first_with_label_and_edit_hint(self):
+        cfg = self._cfg(["w0", "w1"], pinned=["W1", "p2"])
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", "/nonexistent/active.json"):
+            text = self._run_list(cfg, kept=1)
+        lines = [l for l in text.splitlines() if l.strip()[:1].isdigit()]
+        self.assertEqual([l.split(". ", 1)[1] for l in lines], ["W1 (pinned)", "p2 (pinned)", "w0"])
+        self.assertIn("edit pinned_terms in terms.json", text)
+        self.assertNotIn("delete low-value words", text)
+
+    def test_without_pinned_or_active_output_is_byte_identical_to_legacy(self):
+        cfg = self._cfg(["w0", "w1"])
+        legacy = ' 1. w0\n 2. w1\nterms: 2 words\nbudget: kept 2/2 (~100/200 tokens, exact)\n'
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", "/nonexistent/active.json"):
+            text = self._run_list(cfg, kept=2)
+        self.assertEqual(text, legacy)
+
+    def test_cmd_list_reads_active_file_once(self):
+        cfg = self._cfg(["w0", "w1"])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "active-terms.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "terms": ["w1"]}, f)
+            with mock.patch.object(terms, "ACTIVE_TERMS_PATH", path), \
+                    mock.patch.object(mt, "load_active_terms", wraps=mt.load_active_terms) as load, \
+                    mock.patch.object(terms, "load_active_terms", load):
+                self._run_list(cfg, kept=1)
+        load.assert_called_once_with()

@@ -80,14 +80,110 @@ def load_terms(path: str = DEFAULT_TERMS_PATH) -> dict:
             cfg = json.load(f)
         if not isinstance(cfg, dict):
             print(f"[voice-input] terms.json 顶层非 dict: {type(cfg).__name__}", file=sys.stderr)
-            return {"terms": [], "hotwords": None, "corrections": {}}
+            return {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []}
         cfg.setdefault("terms", [])
         cfg.setdefault("hotwords", None)
         cfg.setdefault("corrections", {})
+        cfg.setdefault("pinned_terms", [])
         return cfg
     except Exception as e:
         print(f"[voice-input] terms.json load failed: {e}", file=sys.stderr)
-        return {"terms": [], "hotwords": None, "corrections": {}}
+        return {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []}
+
+
+# --- #59: reviewed pool + pinned terms -------------------------------------
+def _dedupe_words(words) -> list:
+    """Normalise a term list: non-list -> []; str/strip/drop blanks; casefold dedupe, keep first order."""
+    if not isinstance(words, list):
+        return []
+    seen, out = set(), []
+    for w in words:
+        if not w:
+            continue                       # 丢 falsy 元素(None 等):str(None)="None" 会污染词表
+        s = str(w).strip()
+        if s and s.casefold() not in seen:
+            seen.add(s.casefold())
+            out.append(s)
+    return out
+
+
+def pinned_terms_of(cfg) -> list:
+    """Pinned terms normalised. Pure, never raises (#59 D1). Shared by merge_pool and the refresher;
+    never derive pinned from the pool prefix (pinned and terms may overlap)."""
+    return _dedupe_words(cfg.get("pinned_terms") if isinstance(cfg, dict) else None)
+
+
+def merge_pool(cfg) -> list:
+    """Effective reviewed pool = pinned first + terms, casefold-deduped, order preserved. Pure, never raises."""
+    if not isinstance(cfg, dict):
+        return []
+    return _dedupe_words([*pinned_terms_of(cfg), *_dedupe_words(cfg.get("terms"))])
+
+
+ACTIVE_TERMS_PATH = os.path.expanduser("~/.config/voice-input/active-terms.json")
+ACTIVE_TERMS_VERSION = 1
+_ACTIVE_TERMS_STATE = {"warned": False}
+
+
+def _warn_active_invalid(reason: str) -> None:
+    """A present-but-invalid active list is reported once per process; a missing file is silent."""
+    if not _ACTIVE_TERMS_STATE["warned"]:
+        _ACTIVE_TERMS_STATE["warned"] = True
+        print(f"[voice-input] active-terms.json invalid ({reason}); falling back to terms.json",
+              file=sys.stderr)
+
+
+def load_active_terms(path: str | None = None) -> list[str] | None:
+    """Read the active-list state file -> word list, or None when missing/invalid. Never raises (#59 D2).
+
+    Invalid = unreadable / non-UTF-8 / bad JSON / top level not a dict / version mismatch /
+    `terms` not a list, empty, or containing any non-str / blank element (strict, per spec D2 —
+    unlike merge_pool, which stringifies). `path` defaults to ACTIVE_TERMS_PATH resolved at call
+    time (so tests can patch the module attribute).
+    """
+    try:
+        with open(path if path is not None else ACTIVE_TERMS_PATH, encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        _warn_active_invalid(type(e).__name__)
+        return None
+    if not isinstance(state, dict) or state.get("version") != ACTIVE_TERMS_VERSION:
+        _warn_active_invalid("unsupported version")
+        return None
+    raw = state.get("terms")
+    # spec D2 is strict here (unlike merge_pool): any non-str or blank element invalidates the file
+    if not isinstance(raw, list) or not raw or any(not isinstance(w, str) or not w.strip() for w in raw):
+        _warn_active_invalid("bad terms")
+        return None
+    return _dedupe_words(raw)
+
+
+def effective_terms(cfg: dict, active_loader=None) -> list:
+    """What the transcription side feeds to build_prompt and the echo guard (#59 D3).
+
+    At read time, pinned words in the pool come first in config order, followed by unpinned active
+    words still in the pool in active order and then the remaining pool words in config order.
+    A missing or invalid active list gives pool order. Any exception falls back to cfg["terms"].
+    """
+    try:
+        pool = merge_pool(cfg)
+        active = (active_loader or load_active_terms)()
+        if active is None:
+            return pool
+        pool_cf = {t.casefold() for t in pool}
+        pinned = [p for p in pinned_terms_of(cfg) if p.casefold() in pool_cf]
+        pinned_cf = {p.casefold() for p in pinned}
+        active_candidates = pool_cf - pinned_cf
+        in_pool = [a for a in active if a.casefold() in active_candidates]
+        ordered_cf = pinned_cf | {a.casefold() for a in in_pool}
+        rest = [p for p in pool if p.casefold() not in ordered_cf]
+        return pinned + in_pool + rest
+    except Exception as e:
+        print(f"[voice-input] effective_terms failed, degrade to terms.json: {e}", file=sys.stderr)
+        src = cfg.get("terms", []) if isinstance(cfg, dict) else []
+        return _dedupe_words(src)
 
 
 def apply_corrections_counted(text, corrections):

@@ -9,7 +9,7 @@
 
 Linux 语音输入工具 — 按住快捷键录音，松开即转写并输入到当前窗口。
 
-基于 [faster-whisper](https://github.com/SYSTRAN/faster-whisper)（CTranslate2）+ CUDA GPU 加速，**完全本地离线**转写，数据不出本机。多引擎可选（`VOICE_INPUT_ENGINE`），见[功能](#功能)。
+基于 [faster-whisper](https://github.com/SYSTRAN/faster-whisper)（CTranslate2）+ CUDA GPU 加速，转写本身**完全本地离线**。可选的动态活动词表（#59）启用后会把最近 24 小时的转写文本发送到你配置的端点，音频留在本机。多引擎可选（`VOICE_INPUT_ENGINE`），见[功能](#功能)。
 
 ## 目录
 
@@ -177,6 +177,8 @@ systemctl --user enable --now voice-hold.service
 | `VOICE_INPUT_ARCHIVE_KEEP_DAYS` | `0` | 归档保留期：`0` = 全量保留（默认）；`N>0` 时转写进程启动会删除 N 天前的录音目录。`index.jsonl` 不会被重写 | `systemctl --user edit voice-hold` 加 drop-in，如 `Environment=VOICE_INPUT_ARCHIVE_KEEP_DAYS=30` |
 | `VOICE_INPUT_PAUSE_MEDIA` | `1`（开） | 录音时自动暂停 MPRIS 播放器（Chrome 等），松手后恢复 | `VOICE_INPUT_PAUSE_MEDIA=0 ./voice-ptt.sh` |
 | `~/.config/voice-input/terms.json` | （无） | 自定义词汇热词，见下 | 编辑该文件 |
+| `~/.config/voice-input/terms.json` 中的 `pinned_terms` | `[]` | 每次读取词表和刷新时都优先占用 token 预算，无需在 `terms` 中重复填写 | 编辑 `terms.json` |
+| `~/.config/voice-input/active-terms.json` | 由 `active_terms.py refresh` 生成 | 转写时先用固定词，再按活动词表的顺序使用仍在总池中的其他活动词，最后用 `terms.json` 中的其余词 | 删除文件后按 `terms.json` 顺序回退（固定词优先），直到下次成功刷新。要长期回退，停用定时器并删除文件（见下文） |
 | `VOICE_INPUT_WAYLAND_METHOD` | `paste` | Wayland 上屏方式：`paste` = 剪贴板粘贴（`wl-copy` + `ydotool` 组合键），`type` = 模拟打字 | `systemctl --user edit voice-hold` 加 drop-in，如 `Environment=VOICE_INPUT_WAYLAND_METHOD=type` |
 | `VOICE_INPUT_PASTE_COMBO` | `ctrl+shift+v` | paste 方式的组合键（终端惯例；VS Code 等只认 `ctrl+v` 的应用改这个） | `systemctl --user edit voice-hold` 加 drop-in，如 `Environment=VOICE_INPUT_PASTE_COMBO=ctrl+v` |
 | `VOICE_INPUT_RESIDENT` | `1`（开） | 常驻转写 worker：模型跨听写常驻（daemon 启动即预热）。`0` = 退回旧的每次听写 spawn（每次都重新加载模型） | `systemctl --user edit voice-hold` 加 drop-in，如 `Environment=VOICE_INPUT_RESIDENT=0` |
@@ -333,6 +335,44 @@ worker 只在启动时加载一次模型，**不支持运行中热切换**，因
 - **健壮性**：文件缺失、格式损坏或非 UTF-8 都不会中断转写——自动降级为无热词转写并打印告警
 - **全引擎生效**：cuda/cpu（faster-whisper）与 npu（stateful 管线，#27）均支持
 
+`contrib/manage_terms.py list` 的编号按运行时顺序排列。固定词按配置顺序排在最前，仍在总池中的其他活动词按活动词表顺序排在其后，最后是 `terms.json` 中的其余词。没有有效活动词表时，整个总池都按 `terms.json` 的顺序排列，固定词优先。修改 `pinned_terms` 后，下次读取词表立即生效，下次成功刷新会将固定词排在活动词表的开头。`list` 用 `(pinned)` 标记固定词，用 `(active)` 标记其余活动词。`add` / `remove` 仍只修改 `terms`。
+
+#### 动态活动词表（#59）
+
+`active_terms.py refresh` 为了给词表排序，将最近 24 小时的 `raw` / `final` 转写**文本**（最多 200 条）和审核过的总池（`pinned_terms` 与 `terms`）发送到你配置的 OpenAI 兼容端点。**音频留在本机。** 模型只负责给总池中的词排序。本地校验会丢弃池外词，并在 200 token 预算内按固定词、模型排序的词、总池余量的顺序装填。刷新失败时保留上一次的活动词表。
+
+创建 `~/.config/voice-input/active-terms.env`，以 `NAME=value` 格式填写 systemd 服务的配置。
+
+- `VOICE_INPUT_LLM_API_KEY` 是调用端点所需的 API 密钥。
+- `VOICE_INPUT_LLM_BASE_URL` 默认为 `https://api.deepseek.com`。
+- `VOICE_INPUT_LLM_MODEL` 默认为 `deepseek-flash`。
+
+执行 `chmod 600 ~/.config/voice-input/active-terms.env`，不要把该文件放进仓库。
+
+在仓库根目录部署用户单元。如果仓库不在 `~/work/git-repo/voice-input`，先调整服务文件中 `ExecStart` 的两个路径再部署。
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/voice-active-terms.{service,timer} ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now voice-active-terms.timer
+```
+
+定时器每 30 分钟触发一次刷新。用 `venv/bin/python3 active_terms.py status` 查看当前活动词表及预算占用。`journalctl --user -u voice-active-terms.service` 可看到类似下面的日志。
+
+```text
+[active-terms] refreshed: …
+[active-terms] unchanged (fingerprint match)
+[active-terms] no records in last 24h
+[active-terms] refresh failed (http 401); keeping previous active list
+```
+
+要长期回退到 `terms.json` 顺序（固定词优先），停用定时器并删除生成的文件。
+
+```bash
+systemctl --user disable --now voice-active-terms.timer && rm -f ~/.config/voice-input/active-terms.json
+```
+
+只删除文件会回退到定时器下次生成活动词表为止。只停用定时器则会继续使用上一次生成的词表。
+
 ## 工作原理
 
 1. **按下按键**：记住当前活跃窗口，暂停 MPRIS 媒体，`arecord` 开始录音（16 kHz 单声道）
@@ -362,16 +402,19 @@ pactl set-default-source <源名>   # 或：wpctl set-default <id>
 | `transcribe_guard.py` | 词表回声熔断：检测 prompt 回声循环，去 prompt 重转（#43） |
 | `transcribe_worker.py` / `worker_supervisor.py` / `worker_protocol.py` | 常驻转写 worker（#25）三件套：worker 子进程、活性监督、IPC 协议 |
 | `terms.py` | 热词支持：加载 `terms.json`，构造 `initial_prompt` + transcribe 参数 |
+| `active_terms.py` | 动态活动词表：排序总池词、校验并保存活动词表、查看状态（#59） |
 | `archive.py` | 录音归档（音频 + 转写文本存到 `~/.local/share/voice-input/recordings/`，含 `index.jsonl` 索引） |
 | `media_pause.py` | 录音时自动暂停/恢复 MPRIS 媒体（Chrome 等），走系统 D-Bus，零依赖 |
 | `voice-toggle.sh` | 切换模式脚本（按一下开始，再按一下停止并输入） |
 | `paste.py` | 上屏分流：构造 wayland（ydotool）/ x11（xdotool）上屏命令序列（按会话类型分流，#18） |
 | `voice_hold.py` / `contrib/voice-hold.service` | Wayland 按住说话守护（evdev 监听 + GTK 指示浮层）及其 systemd user 单元（#18） |
+| `contrib/voice-active-terms.service` | 执行单次活动词表刷新的 systemd 用户服务（#59） |
+| `contrib/voice-active-terms.timer` | 每 30 分钟触发刷新的 systemd 用户定时器（#59） |
 | `test-mic.sh` | 麦克风测试 |
 | `download-model.sh` / `download-model.py` | 模型下载（hf-mirror.com 镜像 + DoH DNS 修复，绕过 DNS 污染） |
 | `package.json` | pi skills 包清单：`pi.skills` 指向 `./skills`，pi 由此加载仓内 skill（#56） |
 | `skills/voice-input-terms/SKILL.md` | 维护热词词表的 pi skill，经 `contrib/manage_terms.py` 操作（#56） |
-| `test_terms.py` / `test_manage_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` / `test_skill_package.py` | 单元测试（标准库 unittest，共 14 个模块） |
+| `test_terms.py` / `test_manage_terms.py` / `test_active_terms.py` / `test_archive.py` / `test_media_pause.py` / `test_bench.py` / `test_paste.py` / `test_hold.py` / `test_engine.py` / `test_vad_trim.py` / `test_transcribe_guard.py` / `test_transcribe_worker.py` / `test_worker_protocol.py` / `test_worker_supervisor.py` / `test_skill_package.py` | 单元测试（标准库 unittest，共 15 个模块） |
 | `bench/` | NPU/CPU 转写基准 + hold 延迟基准与结果留档（`npu-bench.py` #17、`hold-latency.py` #25） |
 | `docs/` | 设计文档（以中文为主；较新的 `superpowers/` 计划为英文） |
 
@@ -447,13 +490,13 @@ worker 挂死会在 `VOICE_INPUT_TRANSCRIBE_TIMEOUT` 被杀并在下一次听写
 ## 测试
 
 ```bash
-python3 -m unittest test_terms test_manage_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard test_skill_package -v
+python3 -m unittest test_terms test_manage_terms test_active_terms test_archive test_media_pause test_bench test_paste test_hold test_worker_protocol test_worker_supervisor test_transcribe_worker test_vad_trim test_transcribe_guard test_skill_package -v
 venv/bin/python3 -m unittest test_engine -v   # 引擎/CUDA 契约（需要进程内有 numpy）
 venv/bin/python3 -m unittest test_vad_trim -v   # VAD 用例（TestSpeechSpans / TestEndToEnd）
 ```
 
 标准库套件用系统 Python 跑；依赖 VAD 的用例（`TestSpeechSpans`、`TestEndToEnd`）
-在该解释器下 skip，改用 venv 跑。
+在该解释器下 skip，改用 venv 跑。真实 tokenizer 用例（`TestRealTokenizer`）在探测无法加载 `tokenizer.json` 时 skip。
 
 ## License
 

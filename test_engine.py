@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 import engine
+import terms
 
 
 def make_snapshot_base(root: str, model: str, with_model_bin: bool = True) -> str:
@@ -821,12 +822,15 @@ class TestTranscribeOnceTerms(unittest.TestCase):
     REPO = os.path.dirname(os.path.realpath(__file__))
     VENV_PY = os.path.join(REPO, "venv", "bin", "python3")
 
-    def _run_main(self, terms_path: str):
+    def _run_main(self, terms_path: str, active_path: str | None = None):
         """干净子进程跑 main():patch build_model 为记录型假模型,打印标记行。"""
         code = (
             "import io, os, sys, types, contextlib\n"
             "sys.path.insert(0, %r)\n"
             "import engine, transcribe_once\n"
+            "import terms\n"
+            "if os.environ.get('ACTIVE_TERMS_PATH'):\n"
+            "    terms.ACTIVE_TERMS_PATH = os.environ['ACTIVE_TERMS_PATH']\n"
             "calls = {}\n"
             "class FakeModel:\n"
             "    def transcribe(self, wav, language='zh', initial_prompt=None, **kw):\n"
@@ -848,7 +852,8 @@ class TestTranscribeOnceTerms(unittest.TestCase):
                if k not in ("LD_LIBRARY_PATH", "VOICE_INPUT_ENGINE",
                             "VOICE_INPUT_MODEL")}
         env["VOICE_INPUT_ARCHIVE"] = "0"   # #44: never write the real archive
-        env.update({"VOICE_INPUT_ENGINE": "cpu", "TERMS_PATH": terms_path})
+        env.update({"VOICE_INPUT_ENGINE": "cpu", "TERMS_PATH": terms_path,
+                    "ACTIVE_TERMS_PATH": active_path or ""})
         p = subprocess.run([self.VENV_PY, "-c", code],
                            capture_output=True, text=True, env=env)
         markers = dict(
@@ -867,6 +872,18 @@ class TestTranscribeOnceTerms(unittest.TestCase):
         self.assertIn("zima", m["PROMPT"])            # 词表进 initial_prompt
         self.assertEqual(m["EXTRA"], "['hotwords']")  # hotwords 列表 join 后透传
         self.assertEqual(m["OUT"], "你好")             # join/strip 走真实代码
+
+    def test_active_terms_drive_the_prompt(self):  # #59 A12
+        with tempfile.TemporaryDirectory() as root:
+            tp = os.path.join(root, "terms.json")
+            ap = os.path.join(root, "active-terms.json")
+            with open(tp, "w", encoding="utf-8") as f:
+                json.dump({"terms": ["zima", "jfox", "tail"]}, f)
+            with open(ap, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "terms": ["tail"]}, f)
+            p, m = self._run_main(tp, ap)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(m["PROMPT"], repr(terms.build_prompt(["tail", "zima", "jfox"])))
 
     def test_corrections_applied_to_stdout(self):
         with tempfile.TemporaryDirectory() as root:

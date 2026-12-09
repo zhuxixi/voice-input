@@ -2,7 +2,10 @@
 """Manage the voice-input term list at ~/.config/voice-input/terms.json.
 
 Capacity is the token budget (terms.MAX_PROMPT_TOKENS), not a word count:
-this script reports what terms.fill_terms() would actually feed to Whisper,
+this script reports what terms.effective_terms() would feed to Whisper
+(pinned terms still in the pool first, in config order, applied at read
+time; then the active list's words still in the pool, in active order,
+excluding pinned; then the rest of terms.json),
 so the script and the runtime can never disagree about the limit (#50 D4).
 
 Commands: add, list, remove. Standard library only; `terms.json` is re-read on
@@ -21,8 +24,8 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
-from terms import (DEFAULT_TERMS_PATH, MAX_PROMPT_TOKENS, fill_terms,  # noqa: E402
-                   probe_status)
+from terms import (DEFAULT_TERMS_PATH, MAX_PROMPT_TOKENS, effective_terms, fill_terms,  # noqa: E402
+                   load_active_terms, pinned_terms_of, probe_status)
 
 
 class TermsFileError(RuntimeError):
@@ -135,26 +138,48 @@ def clean(words):
     return out
 
 
-def report(cfg):
-    """容量报告: 词数 + 预算占用。口径来自 fill_terms,不解析字符串。"""
-    words = cfg["terms"]
-    kept, tokens, estimated = fill_terms(words)
+def effective_words(cfg: dict) -> tuple[list[str], set[str], set[str]]:
+    """Runtime order (#59): what effective_terms() feeds, plus casefold sets for the source labels."""
+    active = load_active_terms()
+    ordered = effective_terms(cfg, active_loader=lambda: active)
+    pinned_cf = {w.casefold() for w in pinned_terms_of(cfg)}
+    active_cf = {w.casefold() for w in (active or [])}
+    return ordered, pinned_cf, active_cf
+
+
+def report(cfg: dict) -> None:
+    """容量报告: 词数 + 预算占用 (#50 D4 / #59 R4-G1)。
+
+    Follow effective_terms() order: pinned terms still in the pool first
+    (config order, applied at read time), then the active list's words
+    still in the pool (active order, excluding pinned), then the rest of
+    terms.json.
+    """
+    ordered, pinned_cf, _active_cf = effective_words(cfg)
+    _report_ordered(ordered, pinned_cf)
+
+
+def _report_ordered(ordered: list[str], pinned_cf: set[str]) -> None:
+    kept, tokens, estimated = fill_terms(ordered)
     mode = "estimated" if estimated else "exact"
-    print(f"terms: {len(words)} words")
+    print(f"terms: {len(ordered)} words")
     if tokens is None:
         print("budget: (empty term list)")
         return
-    print(f"budget: kept {len(kept)}/{len(words)} "
+    print(f"budget: kept {len(kept)}/{len(ordered)} "
           f"(~{tokens}/{MAX_PROMPT_TOKENS} tokens, {mode})")
     if not estimated:
         st = probe_status()
         if not st["ok"]:
             print(f"note: tokenizer unavailable ({st['reason']})")
-    if len(kept) < len(words):
-        n_drop = len(words) - len(kept)
+    if len(kept) < len(ordered):
+        n_drop = len(ordered) - len(kept)
         if estimated:
             print(f"note: by conservative estimate, term #{len(kept) + 1} onward "
                   f"({n_drop} word(s)) MAY not fit")
+        elif pinned_cf - {w.casefold() for w in kept}:
+            print(f"note: term #{len(kept) + 1} onward ({n_drop} word(s)) is NOT fed to Whisper — "
+                  "pinned terms exceed the budget: edit pinned_terms in terms.json to make room.")
         else:
             print(f"note: term #{len(kept) + 1} onward ({n_drop} word(s)) "
                   "is NOT fed to Whisper — delete low-value words to make room.")
@@ -185,10 +210,16 @@ def cmd_add(cfg, words, path):
     report(cfg)
 
 
-def cmd_list(cfg):
-    for i, w in enumerate(cfg["terms"], 1):
-        print(f"{i:2d}. {w}")
-    report(cfg)
+def cmd_list(cfg: dict) -> None:
+    ordered, pinned_cf, active_cf = effective_words(cfg)
+    for i, w in enumerate(ordered, 1):
+        labels = ""
+        if w.casefold() in pinned_cf:
+            labels += " (pinned)"
+        if w.casefold() in active_cf and w.casefold() not in pinned_cf:
+            labels += " (active)"
+        print(f"{i:2d}. {w}{labels}")
+    _report_ordered(ordered, pinned_cf)
 
 
 def cmd_remove(cfg, words, path):
