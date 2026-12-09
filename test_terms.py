@@ -1,10 +1,13 @@
+import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 import unittest.mock as _mock
+from unittest import mock
 
 import terms
 from terms import DEFAULT_TERMS_PATH, load_terms, build_prompt, build_transcribe_kwargs
@@ -692,6 +695,64 @@ class TestMergePool(unittest.TestCase):
                 f.write('{"terms": ["a"]}')
             cfg = terms.load_terms(p)
         self.assertEqual(cfg["pinned_terms"], [])
+
+
+class TestLoadActiveTerms(unittest.TestCase):
+    """#59 A2: valid -> list; seven invalid shapes -> None; warn once per process; never raises."""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="vi-active-")
+        self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
+        terms._ACTIVE_TERMS_STATE["warned"] = False
+        self.addCleanup(terms._ACTIVE_TERMS_STATE.__setitem__, "warned", False)
+
+    def _write(self, content, binary=False):
+        p = os.path.join(self._tmp, "active-terms.json")
+        with open(p, "wb" if binary else "w", encoding=None if binary else "utf-8") as f:
+            f.write(content)
+        return p
+
+    def _valid(self):
+        return json.dumps({"version": 1, "terms": ["zima", "JFOX", "jfox ", "jfox"]})
+
+    def test_valid_returns_stripped_deduped_list(self):
+        self.assertEqual(terms.load_active_terms(self._write(self._valid())), ["zima", "JFOX"])
+
+    def test_missing_file_is_silent_none(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(terms.load_active_terms(os.path.join(self._tmp, "nope.json")))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_invalid_shapes_return_none(self):
+        bad = ["{ not json", "[1, 2]", json.dumps({"version": 2, "terms": ["a"]}),
+               json.dumps({"terms": ["a"]}), json.dumps({"version": 1, "terms": []}),
+               json.dumps({"version": 1, "terms": ["  "]}), json.dumps({"version": 1, "terms": "a"}),
+               json.dumps({"version": 1, "terms": ["a", 3]})]
+        for content in bad:
+            with self.subTest(content=content):
+                # warn-once is per process; reset so each shape is checked for its own warning line
+                terms._ACTIVE_TERMS_STATE["warned"] = False
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertIsNone(terms.load_active_terms(self._write(content)))
+                self.assertIn("active-terms.json invalid", err.getvalue())
+
+    def test_non_utf8_returns_none(self):
+        self.assertIsNone(terms.load_active_terms(self._write(b"\xff\xfe{", binary=True)))
+
+    def test_warns_once_per_process(self):
+        p = self._write("{ not json")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            terms.load_active_terms(p)
+            terms.load_active_terms(p)
+        self.assertEqual(err.getvalue().count("active-terms.json invalid"), 1)
+
+    def test_default_path_is_module_attribute_read_at_call_time(self):
+        p = self._write(self._valid())
+        with mock.patch.object(terms, "ACTIVE_TERMS_PATH", p):
+            self.assertEqual(terms.load_active_terms(), ["zima", "JFOX"])
 
 
 if __name__ == "__main__":

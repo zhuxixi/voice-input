@@ -120,6 +120,46 @@ def merge_pool(cfg) -> list:
     return _dedupe_words([*pinned_terms_of(cfg), *_dedupe_words(cfg.get("terms"))])
 
 
+ACTIVE_TERMS_PATH = os.path.expanduser("~/.config/voice-input/active-terms.json")
+ACTIVE_TERMS_VERSION = 1
+_ACTIVE_TERMS_STATE = {"warned": False}
+
+
+def _warn_active_invalid(reason: str) -> None:
+    """A present-but-invalid active list is reported once per process; a missing file is silent."""
+    if not _ACTIVE_TERMS_STATE["warned"]:
+        _ACTIVE_TERMS_STATE["warned"] = True
+        print(f"[voice-input] active-terms.json invalid ({reason}); falling back to terms.json",
+              file=sys.stderr)
+
+
+def load_active_terms(path: str = None):
+    """Read the active-list state file -> word list, or None when missing/invalid. Never raises (#59 D2).
+
+    Invalid = unreadable / non-UTF-8 / bad JSON / top level not a dict / version mismatch /
+    `terms` not a list, empty, or containing any non-str / blank element (strict, per spec D2 —
+    unlike merge_pool, which stringifies). `path` defaults to ACTIVE_TERMS_PATH resolved at call
+    time (so tests can patch the module attribute).
+    """
+    try:
+        with open(path or ACTIVE_TERMS_PATH, encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        _warn_active_invalid(type(e).__name__)
+        return None
+    if not isinstance(state, dict) or state.get("version") != ACTIVE_TERMS_VERSION:
+        _warn_active_invalid("unsupported version")
+        return None
+    raw = state.get("terms")
+    # spec D2 is strict here (unlike merge_pool): any non-str or blank element invalidates the file
+    if not isinstance(raw, list) or not raw or any(not isinstance(w, str) or not w.strip() for w in raw):
+        _warn_active_invalid("bad terms")
+        return None
+    return _dedupe_words(raw)
+
+
 def apply_corrections_counted(text, corrections):
     """确定性替换,返回 (新文本, 替换次数)。spec D1。
 
