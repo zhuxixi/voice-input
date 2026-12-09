@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -907,6 +908,125 @@ class TestTranscribeOnceTerms(unittest.TestCase):
                            capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 1)
         self.assertIn("[voice-input] transcribe failed: boom", p.stderr)
+
+
+class TestModelPrecheck(unittest.TestCase):
+    """Run the unchanged shell wrappers' embedded model preflight in isolation."""
+
+    REPO_DIR = Path(__file__).resolve().parent
+    WRAPPERS = ("voice-toggle.sh", "test-mic.sh")
+    NPU_REPOS = {
+        "small-int8-ov": "OpenVINO/whisper-small-int8-ov",
+        "large-v3-turbo-int8-ov": "OpenVINO/whisper-large-v3-turbo-int8-ov",
+        "large-v3-turbo-fp16-ov-npu": (
+            "movensys/whisper-large-v3-turbo-fp16-ov-npu"
+        ),
+    }
+    PATTERN = (
+        r'(?ms)^\s*PRECHECK_ERR=\$\("\$VENV/bin/python3" -c "\n'
+        r'(.*?)\n" 2>&1\)'
+    )
+
+    def _run_precheck(self, wrapper, env_extra, *, ct2_base=None):
+        script_path = self.REPO_DIR / wrapper
+        match = re.search(
+            self.PATTERN, script_path.read_text(encoding="utf-8")
+        )
+        self.assertIsNotNone(match, script_path.name)
+        precheck = match.group(1).replace("$REPO_DIR", str(self.REPO_DIR))
+        if ct2_base is not None:
+            precheck = (
+                "import os, engine\n"
+                "engine.snapshots_base = lambda model: "
+                "os.environ['VOICE_TEST_CT2_BASE']\n"
+                + precheck
+            )
+            env_extra["VOICE_TEST_CT2_BASE"] = ct2_base
+        fixture_env = os.environ.copy()
+        fixture_env.pop("VOICE_INPUT_ENGINE", None)
+        fixture_env.pop("VOICE_INPUT_MODEL", None)
+        fixture_env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, "-c", precheck],
+            cwd=self.REPO_DIR,
+            env=fixture_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def test_npu_registered_models_found(self):
+        for wrapper in self.WRAPPERS:
+            for index, (alias, repo) in enumerate(self.NPU_REPOS.items()):
+                with self.subTest(wrapper=wrapper, alias=alias), (
+                        tempfile.TemporaryDirectory()) as root:
+                    snapshot = (
+                        Path(root) / f"models--{repo.replace('/', '--')}" /
+                        "snapshots" / f"{index + 1:040x}"
+                    )
+                    snapshot.mkdir(parents=True)
+                    (snapshot / "openvino_encoder_model.xml").touch()
+                    env = {
+                        "HF_HUB_CACHE": root,
+                        "VOICE_INPUT_ENGINE": "npu",
+                    }
+                    if alias != "small-int8-ov":
+                        env["VOICE_INPUT_MODEL"] = alias
+                    proc = self._run_precheck(wrapper, env)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertEqual(proc.stderr, "")
+
+    def test_npu_missing_model_has_download_hint(self):
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper=wrapper), tempfile.TemporaryDirectory() as root:
+                proc = self._run_precheck(wrapper, {
+                    "HF_HUB_CACHE": root,
+                    "VOICE_INPUT_ENGINE": "npu",
+                    "VOICE_INPUT_MODEL": "small-int8-ov",
+                })
+                output = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("./download-npu-model.sh small-int8-ov", output)
+
+    def test_npu_unknown_alias_lists_supported_aliases(self):
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper=wrapper), tempfile.TemporaryDirectory() as root:
+                proc = self._run_precheck(wrapper, {
+                    "HF_HUB_CACHE": root,
+                    "VOICE_INPUT_ENGINE": "npu",
+                    "VOICE_INPUT_MODEL": "not-a-model",
+                })
+                output = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("small-int8-ov", output)
+                self.assertIn("large-v3-turbo-int8-ov", output)
+
+    def test_ct2_model_found(self):
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper=wrapper), tempfile.TemporaryDirectory() as root:
+                base = Path(root) / "snapshots"
+                snapshot = base / "downloaded"
+                snapshot.mkdir(parents=True)
+                (snapshot / "model.bin").touch()
+                proc = self._run_precheck(wrapper, {
+                    "VOICE_INPUT_ENGINE": "cuda",
+                    "VOICE_INPUT_MODEL": "large-v3",
+                }, ct2_base=str(base))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertEqual(proc.stderr, "")
+
+    def test_ct2_missing_model_has_legacy_download_hint(self):
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper=wrapper), tempfile.TemporaryDirectory() as root:
+                proc = self._run_precheck(wrapper, {
+                    "VOICE_INPUT_ENGINE": "cuda",
+                    "VOICE_INPUT_MODEL": "large-v3",
+                }, ct2_base=str(Path(root) / "missing"))
+                output = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("./download-model.sh large-v3", output)
 
 
 class TestWrapperExport(unittest.TestCase):
