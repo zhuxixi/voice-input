@@ -126,6 +126,11 @@ cp contrib/voice-hold.service ~/.config/systemd/user/   # 如有需要调整 Exe
 systemctl --user enable --now voice-hold.service
 ```
 
+> **CUDA 警告：**仓库附带的 `contrib/voice-hold.service` 是 **NPU 示例**
+> （`VOICE_INPUT_ENGINE=npu`、`VOICE_INPUT_MODEL=small-int8-ov`）。在
+> 7700K/CUDA 机器上，**不要**用它替换现有 unit；CUDA 路径必须保留自己的
+> `VOICE_INPUT_ENGINE` 与 `VOICE_INPUT_MODEL` 设置。
+
 - 守护日志：`journalctl --user -u voice-hold -f`。
 - 多键盘：监听器默认选第一个具备 KEY_RIGHTALT 能力的设备；可用
   `VOICE_INPUT_DEVICE` 覆盖（`/dev/input/eventN` 路径或名称子串，大小写不敏感）。
@@ -244,6 +249,17 @@ NPU 模型是 OpenVINO 格式（与 faster-whisper 模型分开）。用 `VOICE_
 ./download-npu-model.sh large-v3-turbo-int8-ov
 ```
 
+如果项目 venv 的 `hf` 启动器缺失或陈旧，用以下项目 venv 命令安装或升级：
+
+```bash
+venv/bin/pip install -U huggingface_hub
+```
+
+设置 `HF_HUB_CACHE`、`HF_HOME` 或 `XDG_CACHE_HOME` 时，其值在 `~/` 展开后
+必须是绝对路径。下载 shell 与 `voice-hold` 服务必须使用完全相同的 cache root；
+服务侧用 systemd drop-in 配置相同的值，例如
+`Environment=HF_HUB_CACHE=/absolute/path/to/huggingface/hub`。
+
 命令接受表中任一名称，在 stdout 打印解析出的本地 snapshot 路径，并在下载后
 离线重新校验 snapshot。默认端点是 `https://hf-mirror.com`，可用 `HF_ENDPOINT`
 覆盖。别名错误、venv 中缺少 `hf` CLI 或校验失败时退出码为 1；`hf` 下载失败时
@@ -252,7 +268,7 @@ NPU 模型是 OpenVINO 格式（与 faster-whisper 模型分开）。用 `VOICE_
 
 ```bash
 ./download-npu-model.sh <alias>
-HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download <repo_id>
+HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download <repo_id> --cache-dir <相同绝对-cache-root>
 ```
 
 在已配置 `Environment=VOICE_INPUT_ENGINE=npu` 的 OmniBook NPU 服务上切换模型时，

@@ -147,6 +147,11 @@ cp contrib/voice-hold.service ~/.config/systemd/user/   # adjust ExecStart path 
 systemctl --user enable --now voice-hold.service
 ```
 
+> **CUDA warning:** the bundled `contrib/voice-hold.service` is an **NPU example**
+> (`VOICE_INPUT_ENGINE=npu`, `VOICE_INPUT_MODEL=small-int8-ov`). On the
+> 7700K/CUDA machine, do **not** replace its existing unit with this file; the
+> CUDA path must keep its own `VOICE_INPUT_ENGINE` and `VOICE_INPUT_MODEL` settings.
+
 - Daemon logs: `journalctl --user -u voice-hold -f`.
 - Multiple keyboards: the listener picks the first device exposing KEY_RIGHTALT;
   override with `VOICE_INPUT_DEVICE` (a `/dev/input/eventN` path or a
@@ -290,6 +295,19 @@ Download each model before selecting it:
 ./download-npu-model.sh large-v3-turbo-int8-ov
 ```
 
+If the project venv's `hf` launcher is missing or stale, install or upgrade it
+with the exact project-venv command:
+
+```bash
+venv/bin/pip install -U huggingface_hub
+```
+
+When `HF_HUB_CACHE`, `HF_HOME`, or `XDG_CACHE_HOME` is set, its value must
+resolve to an absolute path after `~/` expansion. The download shell and the
+`voice-hold` service must use the identical cache root; configure the service
+with a matching systemd drop-in such as
+`Environment=HF_HUB_CACHE=/absolute/path/to/huggingface/hub`.
+
 The command accepts any alias from the table, prints the resolved local snapshot
 path on stdout, and re-verifies that snapshot offline after downloading. It uses
 `https://hf-mirror.com` by default; set `HF_ENDPOINT` to override the endpoint.
@@ -301,7 +319,7 @@ the repository ID from the table):
 
 ```bash
 ./download-npu-model.sh <alias>
-HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download <repo_id>
+HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download <repo_id> --cache-dir <same-absolute-cache-root>
 ```
 
 To switch models on an OmniBook NPU service that already sets

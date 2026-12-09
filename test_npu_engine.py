@@ -62,6 +62,28 @@ class TestModelRegistry(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "HOME"):
                 npu_engine.cache_root({})
 
+    def test_cache_root_rejects_relative_settings_and_relative_home(self):
+        cases = (
+            ({"HOME": "/mapped/home", "HF_HUB_CACHE": "models"},
+             "HF_HUB_CACHE", "models"),
+            ({"HOME": "/mapped/home", "HF_HOME": "models"},
+             "HF_HOME", "models"),
+            ({"HOME": "/mapped/home", "XDG_CACHE_HOME": "models"},
+             "XDG_CACHE_HOME", "models"),
+            ({"HOME": "relative/home"}, "HOME", "relative/home"),
+            ({"HOME": "relative/home", "HF_HUB_CACHE": "~/models"},
+             "HF_HUB_CACHE", "~/models"),
+        )
+        for env, variable, value in cases:
+            with self.subTest(variable=variable, value=value):
+                with self.assertRaises(ValueError) as ctx:
+                    npu_engine.cache_root(env)
+                message = str(ctx.exception)
+                self.assertIn(variable, message)
+                self.assertIn(value, message)
+                self.assertIn("NPU model cache root must be an absolute path", message)
+                self.assertIn("download shell and the voice-hold service", message)
+
     def test_model_snapshots_base_uses_registered_organisation(self):
         env = {"HOME": "/home/test", "HF_HUB_CACHE": "/hf"}
         for alias, repository in (
@@ -127,6 +149,35 @@ class TestSnapshotResolution(unittest.TestCase):
             self.assertIn("not-a-40-hex-revision", str(ctx.exception))
             self.assertIn("openvino_encoder_model.xml", str(ctx.exception))
 
+    @unittest.skipUnless(hasattr(os, "symlink"), "requires symbolic links")
+    def test_dangling_ref_fails_instead_of_scanning_older_snapshots(self):
+        with tempfile.TemporaryDirectory() as td:
+            snapshots = Path(td) / "snapshots"
+            self._make_snapshot(snapshots, "a" * 40)
+            ref = snapshots.parent / "refs" / "main"
+            ref.parent.mkdir(parents=True)
+            ref.symlink_to(snapshots.parent / "missing-ref-target")
+            with self.assertRaises(RuntimeError) as ctx:
+                npu_engine.resolve_model_path("small-int8-ov", base=str(snapshots))
+            message = str(ctx.exception)
+            self.assertIn(str(ref), message)
+            self.assertIn("OpenVINO/whisper-small-int8-ov", message)
+            self.assertIn("openvino_encoder_model.xml", message)
+            self.assertIn(f"delete or fix {ref}", message)
+
+    def test_empty_ref_fails_instead_of_scanning_snapshots(self):
+        with tempfile.TemporaryDirectory() as td:
+            snapshots = Path(td) / "snapshots"
+            self._make_snapshot(snapshots, "a" * 40)
+            ref = snapshots.parent / "refs" / "main"
+            ref.parent.mkdir(parents=True)
+            ref.write_text("", encoding="ascii")
+            with self.assertRaises(RuntimeError) as ctx:
+                npu_engine.resolve_model_path("small-int8-ov", base=str(snapshots))
+            message = str(ctx.exception)
+            self.assertIn(str(ref), message)
+            self.assertIn("delete or fix", message)
+
     def test_without_ref_sorted_scan_skips_ct2_only_snapshots(self):
         with tempfile.TemporaryDirectory() as td:
             snapshots = Path(td) / "snapshots"
@@ -182,6 +233,10 @@ class TestSnapshotResolution(unittest.TestCase):
             self.assertIn(
                 "HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download "
                 "OpenVINO/whisper-small-int8-ov",
+                message,
+            )
+            self.assertIn(
+                f"--cache-dir {Path(td).parent.parent}",
                 message,
             )
             self.assertNotIn("huggingface-cli", message)

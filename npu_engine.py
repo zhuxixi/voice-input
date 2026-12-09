@@ -60,13 +60,26 @@ def _expand_cache_path(value: str, env: Mapping[str, str]) -> Path:
 def cache_root(env: Mapping[str, str]) -> Path:
     """Compute the HF hub cache solely from the supplied environment mapping."""
     if env.get("HF_HUB_CACHE"):
-        return _expand_cache_path(env["HF_HUB_CACHE"], env)
-    if env.get("HF_HOME"):
-        return _expand_cache_path(env["HF_HOME"], env) / "hub"
-    if env.get("XDG_CACHE_HOME"):
-        return (_expand_cache_path(env["XDG_CACHE_HOME"], env)
+        variable = "HF_HUB_CACHE"
+        root = _expand_cache_path(env[variable], env)
+    elif env.get("HF_HOME"):
+        variable = "HF_HOME"
+        root = _expand_cache_path(env[variable], env) / "hub"
+    elif env.get("XDG_CACHE_HOME"):
+        variable = "XDG_CACHE_HOME"
+        root = (_expand_cache_path(env[variable], env)
                 / "huggingface" / "hub")
-    return _mapped_home(env) / ".cache" / "huggingface" / "hub"
+    else:
+        variable = "HOME"
+        root = _mapped_home(env) / ".cache" / "huggingface" / "hub"
+    if not root.is_absolute():
+        value = env[variable]
+        raise ValueError(
+            f"[voice-input] {variable}={value!r} gives a relative path; "
+            "the NPU model cache root must be an absolute path shared by the "
+            "download shell and the voice-hold service"
+        )
+    return root
 
 
 def model_snapshots_base(alias: str, env: Mapping[str, str]) -> Path:
@@ -75,9 +88,10 @@ def model_snapshots_base(alias: str, env: Mapping[str, str]) -> Path:
     return cache_root(env) / f"models--{repo.replace('/', '--')}" / "snapshots"
 
 
-def _download_hints(alias: str, repo: str) -> str:
+def _download_hints(alias: str, repo: str, root: Path) -> str:
     return (f"./download-npu-model.sh {alias} or "
-            f"HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download {repo}")
+            f"HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download {repo} "
+            f"--cache-dir {root}")
 
 
 def resolve_model_path(alias: str, *, base: str | None = None,
@@ -95,18 +109,20 @@ def resolve_model_path(alias: str, *, base: str | None = None,
 
     ref = snapshots.parent / "refs" / "main"
     revision = None
-    if ref.exists():
+    if os.path.lexists(ref):
         try:
             revision = ref.read_text(encoding="ascii").strip()
         except (OSError, UnicodeError) as exc:
             raise RuntimeError(
-                f"Whisper model {alias!r} ({repo}) has unreadable refs/main; "
-                f"expected a 40-hex revision with {_ENCODER}: {exc}"
+                f"Whisper model {alias!r} ({repo}) has unreadable ref {ref}; "
+                f"expected a 40-hex revision with {_ENCODER}; "
+                f"delete or fix {ref}: {exc}"
             ) from exc
         if not _REVISION.fullmatch(revision):
             raise RuntimeError(
                 f"Whisper model {alias!r} ({repo}) has invalid revision "
-                f"{revision!r} in {ref}; expected a 40-hex revision and {_ENCODER}"
+                f"{revision!r} in {ref}; expected a 40-hex revision and "
+                f"{_ENCODER}; delete or fix {ref}"
             )
         candidates = [snapshots / revision]
     else:
@@ -121,7 +137,7 @@ def resolve_model_path(alias: str, *, base: str | None = None,
     raise RuntimeError(
         f"Whisper model {alias!r} ({repo}) not found under {snapshots}; "
         f"checked revision(s) {revisions}, each requiring {_ENCODER} — run "
-        f"{_download_hints(alias, repo)}"
+        f"{_download_hints(alias, repo, snapshots.parent.parent)}"
     )
 
 

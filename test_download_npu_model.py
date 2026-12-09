@@ -150,6 +150,17 @@ class TestDownloadNpuModel(unittest.TestCase):
             MODEL_REPOS["small-int8-ov"], "https://hf-mirror.com"
         )
 
+    def test_relative_cache_root_fails_before_calling_hf(self):
+        self.env["HF_HUB_CACHE"] = "relative-models"
+        proc = self._run()
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("HF_HUB_CACHE", proc.stderr)
+        self.assertIn("relative-models", proc.stderr)
+        self.assertIn("NPU model cache root must be an absolute path", proc.stderr)
+        self.assertIn("download shell and the voice-hold service", proc.stderr)
+        self.assertFalse(self.call_path.exists())
+
     def test_missing_hf_cli_has_an_actionable_error(self):
         self.hf.unlink()
         proc = self._run()

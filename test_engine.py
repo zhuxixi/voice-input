@@ -404,12 +404,18 @@ class TestOvResolve(unittest.TestCase):
             engine.default_model("bogus")
 
     def test_ov_snapshots_base_value(self):
-        self.assertEqual(
-            engine.ov_snapshots_base("small-int8-ov"),
-            os.path.expanduser(
-                "~/.cache/huggingface/hub/"
-                "models--OpenVINO--whisper-small-int8-ov/snapshots"),
-        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for variable in (
+                "HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME",
+                "HUGGINGFACE_HUB_CACHE",
+            ):
+                os.environ.pop(variable, None)
+            self.assertEqual(
+                engine.ov_snapshots_base("small-int8-ov"),
+                os.path.expanduser(
+                    "~/.cache/huggingface/hub/"
+                    "models--OpenVINO--whisper-small-int8-ov/snapshots"),
+            )
 
     def test_ov_snapshots_base_supplements_missing_home_in_production(self):
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
@@ -988,6 +994,12 @@ class TestModelPrecheck(unittest.TestCase):
                 output = proc.stdout + proc.stderr
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("./download-npu-model.sh small-int8-ov", output)
+                self.assertIn(
+                    "HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download "
+                    "OpenVINO/whisper-small-int8-ov",
+                    output,
+                )
+                self.assertIn(f"--cache-dir {root}", output)
 
     def test_npu_unknown_alias_lists_supported_aliases(self):
         for wrapper in self.WRAPPERS:
