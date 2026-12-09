@@ -1,0 +1,195 @@
+"""NPU-only Whisper model registry, local snapshot resolution, and runtime adapter.
+
+This module intentionally uses only the standard library at import time. OpenVINO
+GenAI is imported lazily only when constructing a pipeline without an injected
+factory, keeping the CUDA/CPU engine facade independent of the NPU runtime.
+"""
+
+import os
+from collections.abc import Mapping
+from pathlib import Path
+import re
+import sys
+from types import MappingProxyType, SimpleNamespace
+
+
+DEFAULT_MODEL = "small-int8-ov"
+NPU_MODELS = MappingProxyType({
+    DEFAULT_MODEL: "OpenVINO/whisper-small-int8-ov",
+    "large-v3-turbo-int8-ov": "OpenVINO/whisper-large-v3-turbo-int8-ov",
+    "large-v3-turbo-fp16-ov-npu": "movensys/whisper-large-v3-turbo-fp16-ov-npu",
+})
+
+NPU_LIB_DIR = "/usr/lib/x86_64-linux-gnu"
+NPU_COMPILE_CACHE = os.path.expanduser("~/.cache/voice-input/npu-compile-cache")
+
+_ENCODER = "openvino_encoder_model.xml"
+_REVISION = re.compile(r"[0-9a-fA-F]{40}\Z")
+
+
+def model_config(alias: str) -> str:
+    """Return the immutable registry's Hugging Face repository for an alias."""
+    try:
+        return NPU_MODELS[alias]
+    except KeyError:
+        supported = ", ".join(NPU_MODELS)
+        raise ValueError(
+            f"[voice-input] unsupported NPU model {alias!r}; "
+            f"supported aliases: {supported}"
+        ) from None
+
+
+def _expand_cache_path(value: str, home: Path) -> Path:
+    if value == "~":
+        return home
+    if value.startswith("~/"):
+        return home / value[2:]
+    return Path(value)
+
+
+def cache_root(env: Mapping[str, str]) -> Path:
+    """Compute the HF hub cache using hub precedence and env's home directory."""
+    home = Path(env.get("HOME") or Path.home())
+    if env.get("HF_HUB_CACHE"):
+        return _expand_cache_path(env["HF_HUB_CACHE"], home)
+    if env.get("HF_HOME"):
+        return _expand_cache_path(env["HF_HOME"], home) / "hub"
+    if env.get("XDG_CACHE_HOME"):
+        return (_expand_cache_path(env["XDG_CACHE_HOME"], home)
+                / "huggingface" / "hub")
+    return home / ".cache" / "huggingface" / "hub"
+
+
+def model_snapshots_base(alias: str, env: Mapping[str, str]) -> Path:
+    """Return the registered repository's local HF hub snapshots directory."""
+    repo = model_config(alias)
+    return cache_root(env) / f"models--{repo.replace('/', '--')}" / "snapshots"
+
+
+def _download_hints(alias: str, repo: str) -> str:
+    return (f"./download-npu-model.sh {alias} or "
+            f"HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download {repo}")
+
+
+def resolve_model_path(alias: str, *, base: str | None = None,
+                       env: Mapping[str, str] | None = None) -> str:
+    """Resolve a registered model strictly from its local HF hub snapshot."""
+    repo = model_config(alias)
+    if base is None:
+        if env is None:
+            env = dict(os.environ)
+            if not env.get("HOME"):
+                env["HOME"] = str(Path.home())
+        snapshots = model_snapshots_base(alias, env)
+    else:
+        snapshots = Path(base)
+
+    ref = snapshots.parent / "refs" / "main"
+    revision = None
+    if ref.exists():
+        try:
+            revision = ref.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError(
+                f"Whisper model {alias!r} ({repo}) has unreadable refs/main; "
+                f"expected a 40-hex revision with {_ENCODER}: {exc}"
+            ) from exc
+        if not _REVISION.fullmatch(revision):
+            raise RuntimeError(
+                f"Whisper model {alias!r} ({repo}) has invalid revision "
+                f"{revision!r} in {ref}; expected a 40-hex revision and {_ENCODER}"
+            )
+        candidates = [snapshots / revision]
+    else:
+        candidates = sorted(snapshots.iterdir(), key=lambda path: path.name) \
+            if snapshots.is_dir() else []
+
+    for candidate in candidates:
+        if (candidate / _ENCODER).is_file():
+            return str(candidate)
+
+    revisions = ", ".join(path.name for path in candidates) or "<none>"
+    raise RuntimeError(
+        f"Whisper model {alias!r} ({repo}) not found under {snapshots}; "
+        f"checked revision(s) {revisions}, each requiring {_ENCODER} — run "
+        f"{_download_hints(alias, repo)}"
+    )
+
+
+def pipeline_kwargs() -> dict:
+    """Return fresh stateful NPU pipeline construction kwargs."""
+    return {
+        "NPU_PLATFORM": "NPU4000",
+        "word_timestamps": True,
+        "CACHE_DIR": NPU_COMPILE_CACHE,
+    }
+
+
+def child_env(env: dict, prepend_library_path) -> dict:
+    """Inject the NPU runtime library directory into an environment copy."""
+    env["LD_LIBRARY_PATH"] = prepend_library_path(env, [NPU_LIB_DIR])
+    return env
+
+
+def build_model(alias: str, *, pipeline_factory=None, model_base=None):
+    path = resolve_model_path(alias, base=model_base)
+    if pipeline_factory is None:
+        from openvino_genai import WhisperPipeline as pipeline_factory
+    return _NpuWhisperAdapter(path, pipeline_factory)
+
+
+def _load_wav_samples(path: str):
+    """wav(16-bit PCM) -> float32 samples for openvino_genai generate()."""
+    import wave
+
+    with wave.open(path) as w:
+        if w.getsampwidth() != 2:
+            raise ValueError(
+                f"wav 采样宽度 {w.getsampwidth()} 字节 ≠ 2(int16);"
+                "先转成 16kHz mono 16-bit(arecord -f S16_LE 即是)"
+            )
+        if w.getframerate() != 16000 or w.getnchannels() != 1:
+            print(
+                f"[voice-input] warn: wav 非 16kHz mono(实际 {w.getframerate()}Hz "
+                f"{w.getnchannels()}ch),whisper 内部会重采样",
+                file=sys.stderr,
+            )
+        data = w.readframes(w.getnframes())
+
+    import numpy as np
+
+    return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+class _NpuWhisperAdapter:
+    """Adapt openvino_genai WhisperPipeline to the faster-whisper call shape."""
+
+    def __init__(self, model_dir: str, pipeline_factory):
+        self._pipe = pipeline_factory(model_dir, device="NPU",
+                                      **pipeline_kwargs())
+
+    def transcribe(self, wav, language="zh", initial_prompt=None, hotwords=None,
+                   **_ignored):
+        gen_kwargs = {}
+        if initial_prompt:
+            gen_kwargs["initial_prompt"] = initial_prompt
+        if hotwords:
+            gen_kwargs["hotwords"] = hotwords
+        samples = _load_wav_samples(wav)
+        result = self._pipe.generate(samples, language=language, **gen_kwargs)
+        text = self._extract_text(result)
+        segments = [SimpleNamespace(text=text)] if text else []
+        return segments, SimpleNamespace(language=language)
+
+    @staticmethod
+    def _extract_text(result) -> str:
+        """Accept generate results shaped as str, .text, or a .texts list."""
+        if isinstance(result, str):
+            return result.strip()
+        for attr in ("text", "texts"):
+            value = getattr(result, attr, None)
+            if isinstance(value, str):
+                return value.strip()
+            if isinstance(value, list):
+                return " ".join(str(x) for x in value).strip()
+        return str(result).strip()

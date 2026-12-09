@@ -12,7 +12,6 @@
 
 import os
 import sys
-from types import SimpleNamespace
 
 # npu 已接入:OpenVINO GenAI 管线(build_model 的 adapter);cuda/cpu/auto 不变。
 VALID_ENGINES = ("cuda", "cpu", "auto", "npu")
@@ -24,28 +23,19 @@ ENV_MODEL = "VOICE_INPUT_MODEL"
 DEFAULT_ENGINE = "cuda"
 DEFAULT_MODEL = "large-v3"
 
-# engine=npu 时进程启动前置库目录(ze 驱动库;OmniBook/Arch 本机已验证)
-NPU_LIB_DIR = "/usr/lib/x86_64-linux-gnu"
-
-# NPU 编译缓存:stateful+word_timestamps 条目冷 ~155s 一次性,热 ~1.4s 跨进程
-# 生效;目录总量 ~2.4GB(含历史静态管线条目,可整目录 rm 重建,代价一次冷编译)
-# (2026-09-30 本机实测,#27)
-NPU_COMPILE_CACHE = os.path.expanduser("~/.cache/voice-input/npu-compile-cache")
-
-
 def npu_pipeline_kwargs() -> dict:
-    """npu 构造参数单一定义点(#27):stateful 管线 + word_timestamps=True。
+    """Forward to the NPU module's stateful pipeline construction kwargs."""
+    import npu_engine
+    return npu_engine.pipeline_kwargs()
 
-    不含 STATIC_PIPELINE:NPU 默认即 stateful;显式 True 会走带断言的静态
-    管线,硬拒 initial_prompt/hotwords。word_timestamps 必须构造期传入:
-    它决定 decoder 的 SDPA 分解与输入形状(pipeline.cpp:98-114),构造后
-    在 generate() 传无效且会崩(连空串都崩,#27 调研 R3)。
-    """
-    return {
-        "NPU_PLATFORM": "NPU4000",
-        "word_timestamps": True,
-        "CACHE_DIR": NPU_COMPILE_CACHE,
-    }
+
+def __getattr__(name: str):
+    """Lazily re-export NPU implementation details without an import-time dependency."""
+    if name in ("NPU_LIB_DIR", "NPU_COMPILE_CACHE", "_NpuWhisperAdapter",
+                "_load_wav_samples"):
+        import npu_engine
+        return getattr(npu_engine, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def model_name(env: dict) -> str:
@@ -123,7 +113,8 @@ def required_lib_paths(engine: str, site_packages: str = None) -> list:
             f"{site_packages}/nvidia/cuda_nvrtc/lib",
         ]
     if engine == "npu":
-        return [NPU_LIB_DIR]
+        import npu_engine
+        return [npu_engine.NPU_LIB_DIR]
     return []
 
 
@@ -159,14 +150,21 @@ def default_model(engine: str) -> str:
     不存在的 OpenVINO/whisper-large-v3。#16 契约(cuda 默认 large-v3)不动。
     """
     _validated_engine(engine)
-    return "small-int8-ov" if engine == "npu" else DEFAULT_MODEL
+    if engine == "npu":
+        import npu_engine
+        return npu_engine.DEFAULT_MODEL
+    return DEFAULT_MODEL
 
 
 def ov_snapshots_base(model: str) -> str:
     """OpenVINO 模型的 HF hub snapshots 目录(仅拼路径,不检查存在性)。"""
-    return os.path.expanduser(
-        f"~/.cache/huggingface/hub/models--OpenVINO--whisper-{model}/snapshots"
-    )
+    import npu_engine
+    try:
+        return str(npu_engine.model_snapshots_base(model, os.environ))
+    except ValueError:
+        # terms probes paths before build_model validates an explicitly bad alias.
+        return str(npu_engine.cache_root(os.environ)
+                   / f"models--OpenVINO--whisper-{model}" / "snapshots")
 
 
 def child_env(env: dict) -> dict:
@@ -182,7 +180,8 @@ def child_env(env: dict) -> dict:
     except ValueError:
         return out
     if eng == "npu":
-        out["LD_LIBRARY_PATH"] = prepend_library_path(out, required_lib_paths("npu"))
+        import npu_engine
+        return npu_engine.child_env(out, prepend_library_path)
     return out
 
 
@@ -194,26 +193,28 @@ def resolve_model_path(model: str = None, base: str = None, layout: str = "ct2")
     """选第一个含布局谓词文件的快照子目录(#11 逻辑按模型名+格式泛化)。
 
     layout="ct2"(默认):谓词 model.bin,与历史行为逐字一致(A5 契约);
-    layout="ov":谓词 openvino_encoder_model.xml(OpenVINO/GenAI 布局)。
+    layout="ov":委托 NPU 注册表及本地 OpenVINO 快照解析器。
     base 可注入供单测造布局;找不到抛 RuntimeError,错误信息按布局区分
-    下载命令(ct2 -> download-model.sh;ov -> huggingface-cli)。
+    下载命令(ct2 -> download-model.sh;ov -> download-npu-model.sh/hf)。
     """
     if layout not in _LAYOUT_PREDICATE:
         raise ValueError(f"[voice-input] unknown model layout {layout!r}")
-    predicate = _LAYOUT_PREDICATE[layout]
     if model is None:
         model = model_name(os.environ)
+    if layout == "ov":
+        import npu_engine
+        return npu_engine.resolve_model_path(model, base=base)
+    predicate = _LAYOUT_PREDICATE[layout]
     if base is None:
-        base = ov_snapshots_base(model) if layout == "ov" else snapshots_base(model)
+        base = snapshots_base(model)
     if os.path.isdir(base):
         for name in sorted(os.listdir(base)):
             cand = os.path.join(base, name)
             if os.path.isfile(os.path.join(cand, predicate)):
                 return cand
-    hint = (f"./download-model.sh {model}" if layout == "ct2"
-            else f"huggingface-cli download OpenVINO/whisper-{model}")
     raise RuntimeError(
-        f"Whisper model '{model}' ({layout}) not found under {base} — run {hint}"
+        f"Whisper model '{model}' ({layout}) not found under {base} — run "
+        f"./download-model.sh {model}"
     )
 
 
@@ -246,10 +247,10 @@ def build_model(engine: str = None, model: str = None,
         warn = _default_warn
 
     if engine == "npu":
-        path = resolve_model_path(model, base=model_base, layout="ov")
-        if pipeline_factory is None:
-            from openvino_genai import WhisperPipeline as pipeline_factory
-        return _NpuWhisperAdapter(path, pipeline_factory)
+        import npu_engine
+        return npu_engine.build_model(
+            model, pipeline_factory=pipeline_factory, model_base=model_base
+        )
 
     if whisper_factory is None:
         from faster_whisper import WhisperModel as whisper_factory
@@ -266,74 +267,3 @@ def build_model(engine: str = None, model: str = None,
             )
             return whisper_factory(path, **construction_kwargs("cpu"))
     return whisper_factory(path, **construction_kwargs(engine))
-
-
-def _load_wav_samples(path: str):
-    """wav(16-bit PCM) -> float32 采样序列(genai generate 的入参形态)。
-
-    校验先于 numpy 导入(拒绝路径不依赖重依赖);16-bit 硬校验沿 bench 语义
-    (24-bit 会被 int16 解读成垃圾样本且静默成功,必须硬拒)。
-    """
-    import wave
-
-    with wave.open(path) as w:
-        if w.getsampwidth() != 2:
-            raise ValueError(
-                f"wav 采样宽度 {w.getsampwidth()} 字节 ≠ 2(int16);"
-                "先转成 16kHz mono 16-bit(arecord -f S16_LE 即是)"
-            )
-        if w.getframerate() != 16000 or w.getnchannels() != 1:
-            print(
-                f"[voice-input] warn: wav 非 16kHz mono(实际 {w.getframerate()}Hz "
-                f"{w.getnchannels()}ch),whisper 内部会重采样",
-                file=sys.stderr,
-            )
-        data = w.readframes(w.getnframes())
-
-    import numpy as np  # 懒导入:模块顶层保持纯标准库
-
-    return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
-
-
-class _NpuWhisperAdapter:
-    """openvino_genai WhisperPipeline -> faster-whisper WhisperModel 形态适配(#19)。
-
-    暴露同签名 transcribe(),返回 (segments, info)——调用方(voice-ptt.py /
-    transcribe_once.py)零改动。#27 起 stateful 管线 + 构造期 word_timestamps=True,
-    initial_prompt/hotwords 直通 generate(静态管线的硬拒与降级告警已随
-    STATIC_PIPELINE 一并移除)。
-    """
-
-    def __init__(self, model_dir: str, pipeline_factory):
-        # stateful 管线(NPU 默认)+ 构造期 word_timestamps(#27):决定 decoder
-        # SDPA 分解与输入形状,使 initial_prompt/hotwords 可用;CACHE_DIR:
-        # 编译跨进程缓存
-        self._pipe = pipeline_factory(model_dir, device="NPU",
-                                      **npu_pipeline_kwargs())
-
-    def transcribe(self, wav, language="zh", initial_prompt=None, hotwords=None,
-                   **_ignored):
-        # truthy 判断:None/空串不透传——stateful 管线对任何已设值都会崩(#27 R3)
-        gen_kwargs = {}
-        if initial_prompt:
-            gen_kwargs["initial_prompt"] = initial_prompt
-        if hotwords:
-            gen_kwargs["hotwords"] = hotwords
-        samples = _load_wav_samples(wav)
-        result = self._pipe.generate(samples, language=language, **gen_kwargs)
-        text = self._extract_text(result)
-        segments = [SimpleNamespace(text=text)] if text else []
-        return segments, SimpleNamespace(language=language)
-
-    @staticmethod
-    def _extract_text(result) -> str:
-        """兼容 generate 返回值形态(str / .text / .texts 列表)。沿 bench 语义。"""
-        if isinstance(result, str):
-            return result.strip()
-        for attr in ("text", "texts"):
-            v = getattr(result, attr, None)
-            if isinstance(v, str):
-                return v.strip()
-            if isinstance(v, list):
-                return " ".join(str(x) for x in v).strip()
-        return str(result).strip()

@@ -276,6 +276,33 @@ class TestModulePurity(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr.decode())
 
 
+class TestOpenvinoIsolation(unittest.TestCase):
+    def test_cuda_build_does_not_import_npu_or_openvino_modules(self):
+        repo_dir = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as td:
+            base = make_snapshot_base(td, "large-v3")
+            code = """
+import sys
+import engine
+base = sys.argv[1]
+
+def build(path, *, device, compute_type):
+    assert path.endswith('/downloaded'), path
+    assert (device, compute_type) == ('cuda', 'float16')
+    return 'fake-cuda'
+
+for name in ('npu_engine', 'openvino', 'openvino_genai'):
+    assert name not in sys.modules, name
+assert engine.build_model(engine='cuda', model='large-v3',
+                          whisper_factory=build, model_base=base) == 'fake-cuda'
+for name in ('npu_engine', 'openvino', 'openvino_genai'):
+    assert name not in sys.modules, name
+"""
+            proc = subprocess.run([sys.executable, "-c", code, base], cwd=repo_dir,
+                                  capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
 class TestLibPaths(unittest.TestCase):
     """#19 A4: 库路径单点计算 / prepend 幂等 / has_library_paths 谓词 / child_env。"""
 
@@ -394,7 +421,14 @@ class TestOvResolve(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(RuntimeError) as ctx:
                 engine.resolve_model_path("small-int8-ov", base=root, layout="ov")
-            self.assertIn("huggingface-cli download OpenVINO/whisper-small-int8-ov", str(ctx.exception))
+            message = str(ctx.exception)
+            self.assertIn("./download-npu-model.sh small-int8-ov", message)
+            self.assertIn(
+                "HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download "
+                "OpenVINO/whisper-small-int8-ov",
+                message,
+            )
+            self.assertNotIn("huggingface-cli", message)
 
     def test_resolve_ct2_error_mentions_download_model_sh(self):
         with tempfile.TemporaryDirectory() as root:
@@ -488,6 +522,8 @@ class TestNpuConstruction(unittest.TestCase):
             m = engine.build_model(engine="npu", model="small-int8-ov",
                                    pipeline_factory=factory, model_base=base)
         self.assertIsInstance(m, engine._NpuWhisperAdapter)
+        import npu_engine
+        self.assertIs(engine._NpuWhisperAdapter, npu_engine._NpuWhisperAdapter)
         self.assertEqual(len(factory.calls), 1)
         call = factory.calls[0]
         self.assertTrue(call["model_dir"].endswith("abc123"))
@@ -512,7 +548,75 @@ class TestNpuConstruction(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 engine.build_model(engine="npu", model="small-int8-ov",
                                    pipeline_factory=_FakePipeFactory(), model_base=root)
-            self.assertIn("huggingface-cli download", str(ctx.exception))
+            message = str(ctx.exception)
+            self.assertIn("./download-npu-model.sh small-int8-ov", message)
+            self.assertIn(
+                "HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download "
+                "OpenVINO/whisper-small-int8-ov",
+                message,
+            )
+            self.assertNotIn("huggingface-cli", message)
+
+
+class TestNpuDispatch(unittest.TestCase):
+    def test_environment_switches_registered_models_and_defaults_to_small(self):
+        small = "small-int8-ov"
+        turbo = "large-v3-turbo-int8-ov"
+        fp16 = "large-v3-turbo-fp16-ov-npu"
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(
+            os.environ, {"HF_HUB_CACHE": root}, clear=False
+        ):
+            expected = {}
+            for index, alias in enumerate((small, turbo, fp16)):
+                base = engine.ov_snapshots_base(alias)
+                revision = f"{index + 1:040x}"
+                snapshot = os.path.join(base, revision)
+                os.makedirs(snapshot)
+                open(os.path.join(snapshot, "openvino_encoder_model.xml"), "wb").close()
+                ref = os.path.join(os.path.dirname(base), "refs", "main")
+                os.makedirs(os.path.dirname(ref), exist_ok=True)
+                with open(ref, "w", encoding="ascii") as f:
+                    f.write(revision + "\n")
+                if alias in (small, fp16):
+                    open(os.path.join(snapshot, "tokenizer.json"), "wb").close()
+                expected[alias] = snapshot
+
+            factory = _FakePipeFactory()
+            os.environ.pop("VOICE_INPUT_MODEL", None)
+            engine.build_model(engine="npu", pipeline_factory=factory)
+            for alias in (small, turbo, fp16, small):
+                os.environ["VOICE_INPUT_MODEL"] = alias
+                engine.build_model(engine="npu", pipeline_factory=factory)
+
+            self.assertEqual(
+                [call["model_dir"] for call in factory.calls],
+                [expected[small], expected[small], expected[turbo],
+                 expected[fp16], expected[small]],
+            )
+            for call in factory.calls:
+                self.assertEqual(call["kwargs"], {
+                    "device": "NPU",
+                    **engine.npu_pipeline_kwargs(),
+                })
+
+            fp16_base = engine.ov_snapshots_base(fp16)
+            self.assertIn("models--movensys--whisper-large-v3-turbo-fp16-ov-npu",
+                          fp16_base)
+            import terms
+            candidates = terms.tokenizer_candidates(
+                [fp16_base], os.path.dirname(os.path.dirname(fp16_base))
+            )
+            self.assertEqual(
+                candidates[0], os.path.join(expected[fp16], "tokenizer.json")
+            )
+
+    def test_invalid_alias_fails_before_pipeline_construction(self):
+        factory = _FakePipeFactory()
+        with mock.patch.dict(os.environ, {"VOICE_INPUT_MODEL": "turbo-typo"}):
+            with self.assertRaises(ValueError) as ctx:
+                engine.build_model(engine="npu", pipeline_factory=factory)
+        self.assertIn("small-int8-ov", str(ctx.exception))
+        self.assertEqual(factory.calls, [])
 
 
 class TestNpuAdapter(unittest.TestCase):
