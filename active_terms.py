@@ -58,7 +58,7 @@ def load_archive_window(index_path, now, hours=WINDOW_HOURS, max_records=MAX_WIN
             continue
         out.append({"ts": str(rec["ts"]), "raw": str(rec.get("raw", "")), "final": str(rec.get("final", ""))})
     out.sort(key=lambda r: r["ts"])
-    return out[-max_records:]
+    return out[-max_records:] if max_records > 0 else []
 
 
 def pool_of(cfg) -> list:

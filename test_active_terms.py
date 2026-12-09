@@ -53,6 +53,11 @@ class TestWindow(_Tmp):
         self.assertEqual([r["raw"] for r in got], ["r2", "r1", "r0"])
         self.assertTrue(all(set(r) == {"ts", "raw", "final"} for r in got))
 
+    def test_max_records_zero_gives_empty(self):
+        p = self._index([_rec("2026-12-09T09:00:00", "early"), _rec("2026-12-09T10:00:00", "mid"),
+                         _rec("2026-12-09T11:00:00", "late")])
+        self.assertEqual(at.load_archive_window(p, self.NOW, max_records=0), [])
+
     def test_missing_or_unreadable_file_gives_empty(self):
         self.assertEqual(at.load_archive_window(self.path("nope.jsonl"), self.NOW), [])
 
