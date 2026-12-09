@@ -505,3 +505,25 @@ class TestSystemdUnits(unittest.TestCase):
         p = subprocess.run(["systemd-analyze", "calendar", "*-*-* *:00,30:00"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn(":", p.stdout)
+
+
+def _probe_available() -> bool:
+    try:
+        return terms.probe_status()["ok"]
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(_probe_available(), "no tokenizer.json reachable via probe paths")
+class TestRealTokenizer(unittest.TestCase):
+    """#59 A14: a 150-word fixture stays within the exact 200-token budget with pinned kept."""
+
+    def test_150_word_pool_fits_budget_with_pinned_first(self):
+        pool = [f"术语{i:03d}" for i in range(150)]
+        pinned = pool[:3]
+        kept, tokens, estimated = at.select_terms(pool, pinned, pool[149:100:-1])
+        self.assertFalse(estimated)
+        self.assertLessEqual(tokens, terms.MAX_PROMPT_TOKENS)
+        self.assertEqual(kept[:3], pinned)
+        self.assertEqual(kept[3], pool[149])             # model-ranked word right after pinned
+        self.assertGreater(len(kept), 20)
