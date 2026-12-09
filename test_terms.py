@@ -14,7 +14,7 @@ class TestLoadTerms(unittest.TestCase):
     def test_missing_file_returns_empty_no_raise(self):
         # 文件不存在 -> 空配置,不抛
         cfg = load_terms("/nonexistent/path/terms.json")
-        self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}})
+        self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []})
 
     def test_invalid_json_returns_empty_no_raise(self):
         # JSON 错 -> 空配置,不抛
@@ -23,7 +23,7 @@ class TestLoadTerms(unittest.TestCase):
             path = f.name
         try:
             cfg = load_terms(path)
-            self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}})
+            self.assertEqual(cfg, {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []})
         finally:
             os.unlink(path)
 
@@ -34,7 +34,7 @@ class TestLoadTerms(unittest.TestCase):
             path = f.name
         try:
             cfg = load_terms(path)
-            self.assertEqual(cfg, {"terms": ["zima", "jfox"], "hotwords": None, "corrections": {}})
+            self.assertEqual(cfg, {"terms": ["zima", "jfox"], "hotwords": None, "corrections": {}, "pinned_terms": []})
         finally:
             os.unlink(path)
 
@@ -159,7 +159,7 @@ class TestLoadTermsRobustness(unittest.TestCase):
         # JSON 顶层非 dict(裸数组) -> load_terms 降级空配置
         path = self._with_content(b"[1,2,3]")
         try:
-            self.assertEqual(load_terms(path), {"terms": [], "hotwords": None, "corrections": {}})
+            self.assertEqual(load_terms(path), {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []})
         finally:
             os.unlink(path)
 
@@ -167,7 +167,7 @@ class TestLoadTermsRobustness(unittest.TestCase):
         # 非 UTF-8 字节 -> UnicodeDecodeError 被兜底 -> 降级
         path = self._with_content(b"\xff\xfe\x00{")
         try:
-            self.assertEqual(load_terms(path), {"terms": [], "hotwords": None, "corrections": {}})
+            self.assertEqual(load_terms(path), {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []})
         finally:
             os.unlink(path)
 
@@ -662,6 +662,36 @@ class TestDocsAndConstants(unittest.TestCase):
     def test_readme_testing_command_lists_manage_terms(self):
         for name in ("README.md", "README.zh-CN.md"):
             self.assertIn("test_manage_terms", self._read(name), msg=name)
+
+
+class TestMergePool(unittest.TestCase):
+    """#59 A1: pinned_terms_of / merge_pool are pure, order-preserving, never raise."""
+
+    def test_pinned_first_then_terms_casefold_dedup(self):
+        cfg = {"pinned_terms": ["Zima", "jfox"], "terms": ["zima", "Claude", "JFOX", "Claude Code"]}
+        self.assertEqual(terms.merge_pool(cfg), ["Zima", "jfox", "Claude", "Claude Code"])
+
+    def test_pinned_non_list_or_missing_is_empty(self):
+        self.assertEqual(terms.pinned_terms_of({"pinned_terms": "zima"}), [])
+        self.assertEqual(terms.pinned_terms_of({}), [])
+        self.assertEqual(terms.merge_pool({"terms": ["a", "A"]}), ["a"])
+
+    def test_non_str_and_blank_elements_are_dropped(self):
+        cfg = {"pinned_terms": ["  ", None, 3], "terms": [" x ", "", "y"]}
+        self.assertEqual(terms.pinned_terms_of(cfg), ["3"])
+        self.assertEqual(terms.merge_pool(cfg), ["3", "x", "y"])
+
+    def test_non_dict_cfg_gives_empty(self):
+        self.assertEqual(terms.merge_pool(None), [])
+        self.assertEqual(terms.merge_pool(["zima"]), [])
+
+    def test_load_terms_defaults_pinned_terms(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "t.json")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write('{"terms": ["a"]}')
+            cfg = terms.load_terms(p)
+        self.assertEqual(cfg["pinned_terms"], [])
 
 
 if __name__ == "__main__":

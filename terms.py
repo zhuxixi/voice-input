@@ -80,14 +80,44 @@ def load_terms(path: str = DEFAULT_TERMS_PATH) -> dict:
             cfg = json.load(f)
         if not isinstance(cfg, dict):
             print(f"[voice-input] terms.json 顶层非 dict: {type(cfg).__name__}", file=sys.stderr)
-            return {"terms": [], "hotwords": None, "corrections": {}}
+            return {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []}
         cfg.setdefault("terms", [])
         cfg.setdefault("hotwords", None)
         cfg.setdefault("corrections", {})
+        cfg.setdefault("pinned_terms", [])
         return cfg
     except Exception as e:
         print(f"[voice-input] terms.json load failed: {e}", file=sys.stderr)
-        return {"terms": [], "hotwords": None, "corrections": {}}
+        return {"terms": [], "hotwords": None, "corrections": {}, "pinned_terms": []}
+
+
+# --- #59: reviewed pool + pinned terms -------------------------------------
+def _dedupe_words(words) -> list:
+    """Normalise a term list: non-list -> []; str/strip/drop blanks; casefold dedupe, keep first order."""
+    if not isinstance(words, list):
+        return []
+    seen, out = set(), []
+    for w in words:
+        if not w:
+            continue                       # 丢 falsy 元素(None 等):str(None)="None" 会污染词表
+        s = str(w).strip()
+        if s and s.casefold() not in seen:
+            seen.add(s.casefold())
+            out.append(s)
+    return out
+
+
+def pinned_terms_of(cfg) -> list:
+    """Pinned terms normalised. Pure, never raises (#59 D1). Shared by merge_pool and the refresher;
+    never derive pinned from the pool prefix (pinned and terms may overlap)."""
+    return _dedupe_words(cfg.get("pinned_terms") if isinstance(cfg, dict) else None)
+
+
+def merge_pool(cfg) -> list:
+    """Effective reviewed pool = pinned first + terms, casefold-deduped, order preserved. Pure, never raises."""
+    if not isinstance(cfg, dict):
+        return []
+    return _dedupe_words([*pinned_terms_of(cfg), *_dedupe_words(cfg.get("terms"))])
 
 
 def apply_corrections_counted(text, corrections):
