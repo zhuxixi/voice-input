@@ -24,7 +24,7 @@ import archive
 import vad_trim
 from transcribe_guard import transcribe_guarded
 from terms import (DEFAULT_TERMS_PATH, apply_corrections_counted, build_prompt,
-                   build_transcribe_kwargs, load_terms)
+                   build_transcribe_kwargs, effective_terms, load_terms)
 from worker_protocol import (ProtocolError, encode_error, encode_ready, encode_text,
                              parse_line)
 
@@ -115,7 +115,7 @@ def worker_main(conn, *, model_factory=None, terms_loader=load_terms,
             terms_list = []
             try:
                 cfg = terms_loader(DEFAULT_TERMS_PATH)
-                terms_list = cfg.get("terms", [])
+                terms_list = effective_terms(cfg)
                 prompt = build_prompt(terms_list)
                 extra_kw = build_transcribe_kwargs(cfg)
                 corrections = cfg.get("corrections")

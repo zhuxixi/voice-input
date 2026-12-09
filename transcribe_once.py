@@ -21,7 +21,7 @@ import engine
 import vad_trim
 from transcribe_guard import transcribe_guarded
 from terms import (DEFAULT_TERMS_PATH, apply_corrections, build_prompt,
-                   build_transcribe_kwargs, load_terms)
+                   build_transcribe_kwargs, effective_terms, load_terms)
 
 # Derive the repo location from this file (#11): works from any clone path.
 # realpath matches the shell wrappers' readlink -f, so invoking through a
@@ -109,7 +109,7 @@ def main(argv=None, terms_path=DEFAULT_TERMS_PATH) -> int:
     # 同构;load_terms/build_* 内部已降级,这里是双保险)(#27)
     try:
         cfg = load_terms(terms_path)
-        terms_list = cfg.get("terms", [])
+        terms_list = effective_terms(cfg)
         prompt = build_prompt(terms_list)
         extra_kw = build_transcribe_kwargs(cfg)
         corrections = cfg.get("corrections", {})

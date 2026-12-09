@@ -1,0 +1,12 @@
+[Unit]
+Description=voice-input active hotword refresh (rank pool terms by last 24h transcripts)
+
+[Service]
+Type=oneshot
+# Key/base URL/model for the OpenAI-compatible chat endpoint; user-created, chmod 600, never in the repo.
+# Missing file is fine: refresh exits 1 with an actionable line and keeps the previous active list.
+EnvironmentFile=-%h/.config/voice-input/active-terms.env
+# venv interpreter: exact token counts need `tokenizers` (same reason manage_terms re-execs, #54).
+ExecStart=%h/work/git-repo/voice-input/venv/bin/python3 %h/work/git-repo/voice-input/active_terms.py refresh
+TimeoutStartSec=180
+Nice=10
