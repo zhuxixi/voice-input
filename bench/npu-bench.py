@@ -152,11 +152,11 @@ def reexec_command(argv: list, script_path: str) -> list:
 
 def run_bench(model_dir: str, device: str, wav: str, runs: int = 3,
               timeout_s: int = 120, max_new_tokens: int = None,
-              npu_platform: str = None) -> dict:
+              npu_platform: str = None, pipeline_factory=None) -> dict:
     """集成路径:真实加载模型并转写,返回 metrics dict(见 format_report 契约)。
 
-    本函数是唯一碰 openvino 的地方(懒导入);NPU 走静态管线
-    ({"STATIC_PIPELINE": True},官方 NPU 要求),CPU 默认动态。
+    未注入 pipeline_factory 时,openvino_genai 在此懒导入;NPU 与 worker
+    共用有状态管线配置,CPU 不传 NPU 参数。
     genai 2026.4 的 generate() 入参是原始音频浮点序列(不吃文件路径),
     language/max_new_tokens 走 kwargs(实测支持)。
     超时语义(CR 发现 1 修正):SIGALRM 无法中断阻塞中的 C++ generate()
@@ -166,16 +166,16 @@ def run_bench(model_dir: str, device: str, wav: str, runs: int = 3,
     """
     engine.prepend_library_path(os.environ, engine.required_lib_paths("npu"))  # NPU 枚举前置
 
-    from openvino_genai import WhisperPipeline  # 懒导入(纯度契约)
-
     samples = _load_wav(wav)
-    config = {"STATIC_PIPELINE": True} if device == "NPU" else {}
+    config = engine.npu_pipeline_kwargs() if device == "NPU" else {}
     if device == "NPU" and npu_platform:
         # 驱动 1.38.0 仍不向编译器上报平台描述(AUTO_DETECT 失败),需显式指定
         config["NPU_PLATFORM"] = npu_platform
+    if pipeline_factory is None:
+        from openvino_genai import WhisperPipeline as pipeline_factory  # 懒导入(纯度契约)
 
     t0 = time.perf_counter()
-    pipe = WhisperPipeline(model_dir, device=device, **config)
+    pipe = pipeline_factory(model_dir, device=device, **config)
     model_load_s = time.perf_counter() - t0
 
     def transcribe_once():
@@ -186,8 +186,9 @@ def run_bench(model_dir: str, device: str, wav: str, runs: int = 3,
 
     old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
     try:
-        # 首转(含 NPU 静态编译,可能显著偏慢,单独计)。alarm 只置标志:
-        # 迟到完成的 run 记真实耗时与真实文本并标记超预算,不丢结果不伪造数字
+        # 首转(有状态管线已在构造时编译;冷缓存的一次性编译计入 model_load_s)。
+        # alarm 只置标志:迟到完成的 run 记真实耗时与真实文本并标记超预算,
+        # 不丢结果不伪造数字
         _overran["flag"] = False
         signal.alarm(timeout_s)
         t0 = time.perf_counter()
@@ -315,8 +316,8 @@ def main(argv: list = None) -> int:
         os.execve(sys.executable, reexec_command(
             argv if argv is not None else sys.argv[1:],
             os.path.abspath(__file__)), env)
-    # 看门狗预算:加载(可能含 49s NPU 静态编译,给 3 倍超时余量)+ (runs+1) 次
-    # transcribe + 60s 常数;真死锁在此预算后被 SIGKILL,会话不卡死
+    # 看门狗预算:加载(有状态管线构造期编译,冷缓存时可能偏慢,给 3 倍超时余量)
+    # + (runs+1) 次 transcribe + 60s 常数;真死锁在此预算后被 SIGKILL,会话不卡死
     wall = 3 * ns.timeout_s + (ns.runs + 1) * ns.timeout_s + 60
     try:
         metrics = _run_with_watchdog(

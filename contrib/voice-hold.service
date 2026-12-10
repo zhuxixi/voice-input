@@ -10,11 +10,20 @@ After=graphical-session.target
 [Service]
 ExecStart=/usr/bin/python3 %h/work/git-repo/voice-input/voice_hold.py
 # NPU 引擎(#19/#27):stateful 管线 + 构造期 word_timestamps(热词启用)。
-# 编译缓存 ~/.cache/voice-input/npu-compile-cache(~2.4GB,含历史静态管线条目;
-# 可 rm 整目录重建,代价一次 ~155s 冷编译)。
-# #25 常驻 worker(默认开):daemon 启动即后台预热,首次冷编译 ~155s 与之后的热
-# 加载(~1.4s/次)都挪到启动期,首次听写不再等加载。每次听写仍由
-# VOICE_INPUT_TRANSCRIBE_TIMEOUT 兜住(挂死的 worker 被杀,下一次听写重建)。
+# NPU 示例(VOICE_INPUT_ENGINE=npu,VOICE_INPUT_MODEL=small-int8-ov);7700K/CUDA 请勿覆盖现有 unit,CUDA 必须保留自己的 VOICE_INPUT_ENGINE/VOICE_INPUT_MODEL。
+# 模型别名:small-int8-ov(默认)、large-v3-turbo-int8-ov(A,OmniBook 推荐候选)、
+# large-v3-turbo-fp16-ov-npu(B)。先用 ./download-npu-model.sh <alias> 下载
+# (默认 hf-mirror.com,HF_ENDPOINT 可覆盖,下载后离线校验),再改 drop-in 的
+# HF_HUB_CACHE/HF_HOME/XDG_CACHE_HOME(如设置)在 ~/ 展开后必须是绝对路径;
+# 下载 shell 与 voice-hold 服务须用同一 cache root,服务侧用 drop-in Environment= 保持一致。
+# 备用:HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download <repo_id> --cache-dir <相同绝对-cache-root>
+# Environment=VOICE_INPUT_MODEL=<alias> 并执行 systemctl --user daemon-reload &&
+# systemctl --user restart voice-hold;常驻 worker 只在启动时加载模型,不支持热切。
+# 每个模型首次使用在 worker 启动时一次性编译:small ~155s,A/B 本机 ~130–131s。
+# 编译缓存 ~/.cache/voice-input/npu-compile-cache 跨重启复用,请勿清空。
+# #25 常驻 worker(默认开):daemon 启动即后台预热,冷编译与之后的热加载都挪到
+# 启动期,首次听写不再等加载。每次听写仍由 VOICE_INPUT_TRANSCRIBE_TIMEOUT
+# 兜住(挂死的 worker 被杀,下一次听写重建)。Turbo 在当前术语提示词下标点偏少。
 # 逃生开关:drop-in 加 Environment=VOICE_INPUT_RESIDENT=0 退回每次 spawn(此时
 # 冷编译/加载仍落在听写内,由上面的 timeout 兜住)。
 # 无需 LD_LIBRARY_PATH——voice_hold 会给转写子进程自动注入。

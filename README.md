@@ -149,6 +149,11 @@ cp contrib/voice-hold.service ~/.config/systemd/user/   # adjust ExecStart path 
 systemctl --user enable --now voice-hold.service
 ```
 
+> **CUDA warning:** the bundled `contrib/voice-hold.service` is an **NPU example**
+> (`VOICE_INPUT_ENGINE=npu`, `VOICE_INPUT_MODEL=small-int8-ov`). On the
+> 7700K/CUDA machine, do **not** replace its existing unit with this file; the
+> CUDA path must keep its own `VOICE_INPUT_ENGINE` and `VOICE_INPUT_MODEL` settings.
+
 - Daemon logs: `journalctl --user -u voice-hold -f`.
 - Multiple keyboards: the listener picks the first device exposing KEY_RIGHTALT;
   override with `VOICE_INPUT_DEVICE` (a `/dev/input/eventN` path or a
@@ -193,8 +198,8 @@ Known limitations (Wayland):
 - Transcription is bounded by `VOICE_INPUT_TRANSCRIBE_TIMEOUT` (default 120s):
   a hung child is killed and the hotkey keeps working instead of freezing
   forever. With the resident worker a hung worker is killed at the same timeout
-  and rebuilt on the next dictation. For the first NPU run after a cache wipe
-  use ≥240s (cold compile).
+  and rebuilt on the next dictation. For the first use of each NPU model, use
+  ≥240s to allow for its one-time cold compile.
 
 ## Configuration
 
@@ -265,9 +270,9 @@ default `0` such residue stays until you delete it by hand.
 which is what makes `initial_prompt`/`hotwords` work on NPU (#27). Measured on
 an OmniBook (Core Ultra 258V, whisper-small int8): **~1.0s per 8s dictation
 with the term list applied** (the previous static pipeline did ~0.3s but cannot
-carry hotwords), plus ~1.4s model load per dictation. (The `bench/npu-bench.py`
-script still measures the old static pipeline, so its numbers differ from this
-engine path.)
+carry hotwords), plus ~1.4s model load per dictation. `bench/npu-bench.py`
+builds the same stateful pipeline with the same construction arguments as the
+worker and takes one `--model-dir` per run.
 
 Prerequisites (all four):
 
@@ -279,34 +284,98 @@ Prerequisites (all four):
   voice-ptt.sh / voice-toggle.sh / voice_hold inject it automatically. For direct
   CLI use: `export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}`
 
-Model (OpenVINO format — separate from the faster-whisper models):
+NPU models use the OpenVINO format, separate from the faster-whisper models.
+Select one of these stable aliases with `VOICE_INPUT_MODEL`:
+
+| Alias | Hugging Face repository | Role |
+|---|---|---|
+| `small-int8-ov` | `OpenVINO/whisper-small-int8-ov` | Default |
+| `large-v3-turbo-int8-ov` (A) | `OpenVINO/whisper-large-v3-turbo-int8-ov` | Recommended candidate on OmniBook |
+| `large-v3-turbo-fp16-ov-npu` (B) | `movensys/whisper-large-v3-turbo-fp16-ov-npu` | Alternative |
+
+Download each model before selecting it:
 
 ```bash
-huggingface-cli download OpenVINO/whisper-small-int8-ov
+./download-npu-model.sh large-v3-turbo-int8-ov
 ```
 
-Under `engine=npu`, `VOICE_INPUT_MODEL` defaults to `small-int8-ov`.
+If the project venv's `hf` launcher is missing or stale, install or upgrade it
+with the exact project-venv command:
+
+```bash
+venv/bin/pip install -U huggingface_hub
+```
+
+When `HF_HUB_CACHE`, `HF_HOME`, or `XDG_CACHE_HOME` is set, its value must
+resolve to an absolute path after `~/` expansion. The download shell and the
+`voice-hold` service must use the identical cache root; configure the service
+with a matching systemd drop-in such as
+`Environment=HF_HUB_CACHE=/absolute/path/to/huggingface/hub`.
+
+The command accepts any alias from the table, prints the resolved local snapshot
+path on stdout, and re-verifies that snapshot offline after downloading. It uses
+`https://hf-mirror.com` by default; set `HF_ENDPOINT` to override the endpoint.
+A bad alias, a missing venv `hf` CLI, or verification failure exits 1; an `hf`
+download failure preserves the `hf` exit status. Start-up/precheck rejects an
+unknown alias with the supported-alias list. A missing model is never fetched
+by the service; its runtime error gives both of these actionable commands (with
+the repository ID from the table):
+
+```bash
+./download-npu-model.sh <alias>
+HF_ENDPOINT=https://hf-mirror.com venv/bin/hf download <repo_id> --cache-dir <same-absolute-cache-root>
+```
+
+To switch models on an OmniBook NPU service that already sets
+`Environment=VOICE_INPUT_ENGINE=npu`, download the target and edit the service
+drop-in:
+
+```bash
+systemctl --user edit voice-hold
+```
+
+```ini
+[Service]
+Environment=VOICE_INPUT_MODEL=large-v3-turbo-int8-ov
+```
+
+Then reload and restart the resident worker:
+
+```bash
+systemctl --user daemon-reload && systemctl --user restart voice-hold
+journalctl --user -u voice-hold -n 50
+```
+
+The worker loads the model once at start, so **there is no hot switch**; the
+restart is required. To roll back, repeat these steps with
+`Environment=VOICE_INPUT_MODEL=small-int8-ov` or
+`Environment=VOICE_INPUT_MODEL=large-v3-turbo-fp16-ov-npu`.
+
+After the restart, confirm `engine=npu` in the worker ready line, dictate one
+short sentence, and inspect the `model` field in the newest row of
+`~/.local/share/voice-input/recordings/index.jsonl`. This check requires the
+archive to be enabled (`VOICE_INPUT_ARCHIVE=1`, the default).
 
 Notes:
 
-- The first transcription compiles the pipeline once (**~155s** — use
-  `VOICE_INPUT_TRANSCRIBE_TIMEOUT` ≥ 240 for the first run; the bundled example
-  service already sets 240). A compile cache
-  (`~/.cache/voice-input/npu-compile-cache`, ~2.4GB incl. legacy entries) cuts
-  later model loads to ~1.4s. Safe to delete — rebuilt on next run (one ~155s
-  recompile). Warm it up first by running `VOICE_INPUT_ENGINE=npu ./test-mic.sh`
-  once, or just accept one slow first dictation.
+- The first use of each model performs a one-time NPU compile **at worker
+  start**. Measured on this OmniBook, small takes approximately **155s**, and
+  A/B take approximately **130–131s**; keep
+  `VOICE_INPUT_TRANSCRIBE_TIMEOUT` ≥ 240 (the example service sets 240). The
+  compile cache at `~/.cache/voice-input/npu-compile-cache` is reused across
+  restarts, so subsequent model loads are warm.
 - Hotwords (`terms.json`) **are supported on NPU** since #27 (stateful pipeline
   + construction-time `word_timestamps`). They are a probabilistic bias, not a
   guarantee — they can occasionally change nearby common words too (observed
   example: 语音 → 语言). The Wayland
-  hold-to-talk path picks them up via transcribe_once.py.
+  hold-to-talk path picks them up via transcribe_once.py. Turbo models currently
+  produce sparser punctuation under the existing term-list prompt; this is a
+  known limitation of the current shared prompt path.
 - A resident transcription worker keeps the model loaded across dictations
   (#25): the daemon prewarms it at startup, saving ~1.0–1.45s of model load per
-  dictation. The first dictation after a compile-cache wipe no longer pays the
-  ~155s cold compile inside the dictation — the compile happens at daemon
-  startup instead. `bench/hold-latency.py` measures both paths (resident vs the
-  legacy per-dictation spawn).
+  dictation. Any first-use cold compile also happens at daemon startup rather
+  than inside the first dictation. `bench/hold-latency.py` measures both paths
+  (resident vs the legacy per-dictation spawn).
 - Silence trimming (#32) runs before the NPU pipeline: only detected speech is
   handed to `WhisperPipeline`, which also shortens decode time on recordings
   with long pauses. `VOICE_INPUT_VAD=0` opts out.
