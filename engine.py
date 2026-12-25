@@ -10,6 +10,7 @@
 构造参数 device="cuda", compute_type="float16"。勿改默认值;要改先改 spec。
 """
 
+from collections.abc import Mapping
 import os
 import sys
 
@@ -38,12 +39,27 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def model_name(env: dict) -> str:
-    """VOICE_INPUT_MODEL -> 模型名,默认 "large-v3"。
+def configured_model(env: Mapping[str, str], engine: str | None = None) -> str:
+    """VOICE_INPUT_MODEL -> resolved model name, treating unset/blank as omitted.
+
+    Pure function over env (never reads global os.environ): when engine is None,
+    validates VOICE_INPUT_ENGINE from env; unset, empty, or whitespace-only
+    VOICE_INPUT_MODEL falls back to default_model(eng), while non-blank values
+    are returned unchanged so invalid aliases fail fast downstream.
+    """
+    eng = engine_name(env) if engine is None else _validated_engine(engine)
+    raw = env.get(ENV_MODEL)
+    if raw is None or not raw.strip():
+        return default_model(eng)
+    return raw
+
+
+def model_name(env: Mapping[str, str]) -> str:
+    """VOICE_INPUT_MODEL -> 模型名,默认 "large-v3"(未设或纯空白均回退默认值)。
 
     env 显式传 dict(不隐式读全局 os.environ),单测可构造变体而不污染进程环境。
     """
-    return env.get(ENV_MODEL, DEFAULT_MODEL)
+    return configured_model(env, DEFAULT_ENGINE)
 
 
 def _validated_engine(value: str) -> str:
@@ -198,6 +214,8 @@ def resolve_model_path(model: str = None, base: str = None, layout: str = "ct2")
 
     layout="ct2"(默认):谓词 model.bin,与历史行为逐字一致(A5 契约);
     layout="ov":委托 NPU 注册表及本地 OpenVINO 快照解析器。
+    省略 model(None)时按 layout 读取 VOICE_INPUT_MODEL(未设、空串或纯空白均视为省略):
+    layout="ov" 默认 small-int8-ov(default_model("npu")),layout="ct2" 默认 large-v3。
     base 可注入供单测造布局;找不到抛 RuntimeError,错误信息按布局区分
     下载命令(ct2 -> download-model.sh;ov -> download-npu-model.sh/hf)。
     """
@@ -205,9 +223,7 @@ def resolve_model_path(model: str = None, base: str = None, layout: str = "ct2")
         raise ValueError(f"[voice-input] unknown model layout {layout!r}")
     if layout == "ov":
         if model is None:
-            configured = os.environ.get(ENV_MODEL)
-            model = (configured if configured and configured.strip()
-                     else default_model("npu"))
+            model = configured_model(os.environ, "npu")
         import npu_engine
         return npu_engine.resolve_model_path(model, base=base)
     if model is None:
@@ -250,7 +266,7 @@ def build_model(engine: str = None, model: str = None,
     else:
         _validated_engine(engine)
     if model is None:
-        model = os.environ.get(ENV_MODEL) or default_model(engine)
+        model = configured_model(os.environ, engine)
     if warn is None:
         warn = _default_warn
 

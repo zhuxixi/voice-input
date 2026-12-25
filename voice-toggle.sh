@@ -95,7 +95,7 @@ import engine
 try:
     eng = engine.engine_name(dict(os.environ))
     # #19: npu 已实现——按引擎选模型布局与默认模型,毫秒级不加载模型
-    model = os.environ.get(engine.ENV_MODEL) or engine.default_model(eng)
+    model = engine.configured_model(os.environ, eng)
     engine.resolve_model_path(model, layout='ov' if eng == 'npu' else 'ct2')
 except (ValueError, RuntimeError) as e:
     print(e)

@@ -445,16 +445,20 @@ class TestReviewHardening(unittest.TestCase):
         self.assertIn("terms: kept", err.getvalue())
 
     def test_worker_log_string(self):
-        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "transcribe_worker.py"), encoding="utf-8").read()
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "transcribe_worker.py")
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
         self.assertIn("corrections: {n_fixed} replaced", src)
 
     def test_probe_path_resolution(self):
         import sys as _sys, types
+        import engine as real_engine
         fake_engine = types.ModuleType("engine")
         fake_engine.ENV_MODEL = "VOICE_INPUT_MODEL"
         fake_engine.engine_name = lambda env: env.get("VOICE_INPUT_ENGINE", "cuda")
         fake_engine.default_model = lambda name: "small-int8-ov" if name == "npu" else "large-v3"
+        fake_engine.configured_model = real_engine.configured_model
         fake_engine.ov_snapshots_base = lambda m: f"/fake/ov/{m}"
         fake_engine.snapshots_base = lambda m: f"/fake/ct2/{m}"
         fake_tokenizers = types.ModuleType("tokenizers")
@@ -471,12 +475,18 @@ class TestReviewHardening(unittest.TestCase):
             candidate_calls.append((bases, hub_root))
             return [os.path.join(bases[0], "rev1", "tokenizer.json")] if bases and bases[0] else []
         mods = {"engine": fake_engine, "tokenizers": fake_tokenizers}
+        statuses = []
         def probe(env):
+            state = _fresh_state()
             with _mock.patch.dict(_sys.modules, mods), \
                  _mock.patch.object(terms, "tokenizer_candidates", fake_candidates), \
-                 _mock.patch.object(terms, "_TOKENIZER_STATE", _fresh_state()), \
+                 _mock.patch.object(terms, "_TOKENIZER_STATE", state), \
                  _mock.patch.dict(os.environ, env, clear=False):
-                return terms._probe_counter()
+                if "VOICE_INPUT_MODEL" not in env:
+                    os.environ.pop("VOICE_INPUT_MODEL", None)
+                c = terms._probe_counter()
+                statuses.append(terms.probe_status())
+                return c
         counter = probe({"VOICE_INPUT_ENGINE": "cuda"})
         self.assertIsNotNone(counter)
         self.assertEqual(counter("x"), 5)          # 返回可用的 counter
@@ -489,6 +499,13 @@ class TestReviewHardening(unittest.TestCase):
         self.assertEqual(candidate_calls[1][0], ["/fake/ct2/small"])
         probe({"VOICE_INPUT_ENGINE": "npu"})
         self.assertEqual(candidate_calls[2][0], ["/fake/ov/small-int8-ov"])
+        # Whitespace-only VOICE_INPUT_MODEL falls back to the engine default
+        probe({"VOICE_INPUT_ENGINE": "cuda", "VOICE_INPUT_MODEL": " \t"})
+        self.assertEqual(candidate_calls[3][0], ["/fake/ct2/large-v3"])
+        self.assertEqual(statuses[3]["model"], "large-v3")
+        probe({"VOICE_INPUT_ENGINE": "npu", "VOICE_INPUT_MODEL": " \t"})
+        self.assertEqual(candidate_calls[4][0], ["/fake/ov/small-int8-ov"])
+        self.assertEqual(statuses[4]["model"], "small-int8-ov")
 
 
 class TestPromptEcho(unittest.TestCase):
@@ -551,10 +568,12 @@ class TestPromptEcho(unittest.TestCase):
 class TestProbeFailover(unittest.TestCase):
     def _install(self, from_file):
         import types
+        import engine as real_engine
         fake_engine = types.ModuleType("engine")
         fake_engine.ENV_MODEL = "VOICE_INPUT_MODEL"
         fake_engine.engine_name = lambda env: "npu"
         fake_engine.default_model = lambda name: "small-int8-ov"
+        fake_engine.configured_model = real_engine.configured_model
         fake_engine.ov_snapshots_base = lambda m: f"/fake/ov/{m}"
         fake_engine.snapshots_base = lambda m: f"/fake/ct2/{m}"
         fake_tok = types.ModuleType("tokenizers")

@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 
+from test_cache_isolation import IsolatedHfCacheMixin
+
 
 REPO_DIR = Path(__file__).resolve().parent
 MODEL_REPOS = {
@@ -36,8 +38,9 @@ if mode == 'ready':
 """
 
 
-class TestDownloadNpuModel(unittest.TestCase):
+class TestDownloadNpuModel(IsolatedHfCacheMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.repo_dir = self.root / "fixture repo"

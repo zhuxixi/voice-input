@@ -90,7 +90,7 @@ def _labels():
     """(engine, model) for the archive index; never raises (#44)."""
     try:
         eng = os.environ.get(engine.ENV_ENGINE, engine.DEFAULT_ENGINE)
-        model = os.environ.get(engine.ENV_MODEL) or engine.default_model(eng)
+        model = engine.configured_model(os.environ, eng)
         return eng, model
     except Exception:
         return None, None

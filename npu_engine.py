@@ -26,6 +26,12 @@ NPU_COMPILE_CACHE = os.path.expanduser("~/.cache/voice-input/npu-compile-cache")
 
 _ENCODER = "openvino_encoder_model.xml"
 _REVISION = re.compile(r"[0-9a-fA-F]{40}\Z")
+_ZERO_REVISION = "0" * 40
+
+
+def _is_valid_revision(revision: str) -> bool:
+    """True for a 40-hex commit hash that is not Git's all-zero null OID."""
+    return bool(_REVISION.fullmatch(revision)) and revision != _ZERO_REVISION
 
 
 def model_config(alias: str) -> str:
@@ -142,16 +148,19 @@ def resolve_model_path(alias: str, *, base: str | None = None,
                 f"expected a 40-hex revision with {_ENCODER}; "
                 f"delete or fix {ref}: {exc}"
             ) from exc
-        if not _REVISION.fullmatch(revision):
+        if not _is_valid_revision(revision):
             raise RuntimeError(
                 f"Whisper model {alias!r} ({repo}) has invalid revision "
-                f"{revision!r} in {ref}; expected a 40-hex revision and "
+                f"{revision!r} in {ref}; expected a non-zero 40-hex revision and "
                 f"{_ENCODER}; delete or fix {ref}"
             )
         candidates = [snapshots / revision]
     else:
-        candidates = sorted(snapshots.iterdir(), key=lambda path: path.name) \
+        candidates = (
+            [path for path in sorted(snapshots.iterdir(), key=lambda path: path.name)
+             if path.name != _ZERO_REVISION]
             if snapshots.is_dir() else []
+        )
 
     for candidate in candidates:
         if (candidate / _ENCODER).is_file():

@@ -256,7 +256,7 @@ def _probe_counter():
         return _fail_probe(f"engine import failed: {e}")
     try:
         name = engine.engine_name(dict(os.environ))
-        model = os.environ.get(engine.ENV_MODEL) or engine.default_model(name)
+        model = engine.configured_model(os.environ, name)
         base, hub_root = None, None
         try:
             base = (engine.ov_snapshots_base(model) if name == "npu"
