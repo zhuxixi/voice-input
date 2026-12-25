@@ -152,7 +152,7 @@ def _engine_label(engine) -> str:
 
 
 def _model_label(engine) -> str:
-    return os.environ.get(engine.ENV_MODEL) or engine.default_model(_engine_label(engine))
+    return engine.configured_model(os.environ, _engine_label(engine))
 
 
 def main(argv=None) -> int:

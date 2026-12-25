@@ -10,6 +10,7 @@ from unittest import mock
 
 import engine
 import terms
+from test_cache_isolation import IsolatedHfCacheMixin
 
 
 def make_snapshot_base(root: str, model: str, with_model_bin: bool = True) -> str:
@@ -39,7 +40,7 @@ class StubFactory:
         return f"model<{device}>"
 
 
-class TestDefaultContract(unittest.TestCase):
+class TestDefaultContract(IsolatedHfCacheMixin, unittest.TestCase):
     """A1 默认契约:不设环境变量 = HEAD 40f35bb 的历史行为(7700K 零配置不变)。"""
 
     def test_default_engine_is_cuda(self):
@@ -47,6 +48,32 @@ class TestDefaultContract(unittest.TestCase):
 
     def test_default_model_is_large_v3(self):
         self.assertEqual(engine.model_name({}), "large-v3")
+        self.assertEqual(engine.model_name({"VOICE_INPUT_MODEL": ""}), "large-v3")
+        self.assertEqual(engine.model_name({"VOICE_INPUT_MODEL": " \t\n"}), "large-v3")
+
+    def test_configured_model_unifies_blank_fallback_across_engines(self):
+        for value in (None, "", " ", "\t\n"):
+            env = {} if value is None else {"VOICE_INPUT_MODEL": value}
+            with self.subTest(value=value):
+                self.assertEqual(engine.configured_model(env, "npu"), "small-int8-ov")
+                self.assertEqual(engine.configured_model(env, "cuda"), "large-v3")
+                self.assertEqual(engine.configured_model(env, "cpu"), "large-v3")
+                self.assertEqual(engine.configured_model(env, "auto"), "large-v3")
+                self.assertEqual(
+                    engine.configured_model({**env, "VOICE_INPUT_ENGINE": "npu"}),
+                    "small-int8-ov",
+                )
+        self.assertEqual(
+            engine.configured_model({"VOICE_INPUT_MODEL": "large-v3-turbo-int8-ov"}, "npu"),
+            "large-v3-turbo-int8-ov",
+        )
+        # Non-blank padded string stays verbatim so typos fail fast downstream.
+        self.assertEqual(
+            engine.configured_model({"VOICE_INPUT_MODEL": " small-int8-ov "}, "npu"),
+            " small-int8-ov ",
+        )
+        with self.assertRaises(ValueError):
+            engine.configured_model({}, "bogus")
 
     def test_default_snapshots_base_equals_legacy_constant(self):
         # 与 HEAD voice-ptt.py 的 SNAPSHOTS_DIR 常量逐字相等(默认路径字节级不变)
@@ -59,10 +86,11 @@ class TestDefaultContract(unittest.TestCase):
         self.assertEqual(engine.VALID_ENGINES, ("cuda", "cpu", "auto", "npu"))
 
 
-class TestResolveModelPath(unittest.TestCase):
+class TestResolveModelPath(IsolatedHfCacheMixin, unittest.TestCase):
     """A2 路径泛化:按模型名找快照,找不到给可行动错误。"""
 
     def setUp(self):
+        super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.root = self._tmp.name
 
@@ -123,7 +151,7 @@ class TestResolveModelPath(unittest.TestCase):
                     engine.resolve_model_path()  # base 不存在 → 抛,证明 env 生效
 
 
-class TestEngineValidation(unittest.TestCase):
+class TestEngineValidation(IsolatedHfCacheMixin, unittest.TestCase):
     """A3 校验:非法值 fail fast;npu 占位。"""
 
     def test_unknown_engine_raises_listing_valid_values(self):
@@ -145,10 +173,11 @@ class TestEngineValidation(unittest.TestCase):
             engine.build_model(engine="tensor", model="x")
 
 
-class TestBuildModelKwargs(unittest.TestCase):
+class TestBuildModelKwargs(IsolatedHfCacheMixin, unittest.TestCase):
     """A4 构造契约:各引擎的构造参数(含 cuda 逐字契约)。"""
 
     def setUp(self):
+        super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.base = make_snapshot_base(self._tmp.name, "small")
 
@@ -190,7 +219,7 @@ class TestBuildModelKwargs(unittest.TestCase):
         )
 
 
-class TestConstructionKwargs(unittest.TestCase):
+class TestConstructionKwargs(IsolatedHfCacheMixin, unittest.TestCase):
     """构造参数单一定义点(#16 CR 发现 4/6):download-model.py 与 build_model 共用。"""
 
     def test_cuda_kwargs_verbatim(self):
@@ -221,10 +250,11 @@ class TestConstructionKwargs(unittest.TestCase):
             engine.construction_kwargs("tpu")
 
 
-class TestAutoFallback(unittest.TestCase):
+class TestAutoFallback(IsolatedHfCacheMixin, unittest.TestCase):
     """A5 auto 降级:cuda 失败 → warn + cpu int8(仅显式选用)。"""
 
     def setUp(self):
+        super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.base = make_snapshot_base(self._tmp.name, "small")
 
@@ -262,7 +292,7 @@ class TestAutoFallback(unittest.TestCase):
         self.assertEqual(len(stub.calls), 1)
 
 
-class TestModulePurity(unittest.TestCase):
+class TestModulePurity(IsolatedHfCacheMixin, unittest.TestCase):
     """模块纯度:import engine 不得拉起 faster_whisper(无 GPU 机器可跑单测)。"""
 
     def test_import_does_not_pull_faster_whisper(self):
@@ -279,7 +309,7 @@ class TestModulePurity(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr.decode())
 
 
-class TestOpenvinoIsolation(unittest.TestCase):
+class TestOpenvinoIsolation(IsolatedHfCacheMixin, unittest.TestCase):
     def test_cuda_build_does_not_import_npu_or_openvino_modules(self):
         repo_dir = os.path.dirname(os.path.abspath(__file__))
         with tempfile.TemporaryDirectory() as td:
@@ -306,7 +336,7 @@ for name in ('npu_engine', 'openvino', 'openvino_genai'):
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
-class TestLibPaths(unittest.TestCase):
+class TestLibPaths(IsolatedHfCacheMixin, unittest.TestCase):
     """#19 A4: 库路径单点计算 / prepend 幂等 / has_library_paths 谓词 / child_env。"""
 
     SITE = "/venv/lib/python3.12/site-packages"
@@ -391,7 +421,7 @@ class TestLibPaths(unittest.TestCase):
         self.assertEqual(engine.child_env(src), src)
 
 
-class TestOvResolve(unittest.TestCase):
+class TestOvResolve(IsolatedHfCacheMixin, unittest.TestCase):
     """#19 A2: default_model 矩阵 / ov 布局谓词 / 分布局错误信息。"""
 
     def test_default_model_matrix(self):
@@ -489,6 +519,11 @@ class TestOvResolve(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine.resolve_model_path("x", base="/tmp", layout="onnx")
 
+    def test_resolve_model_path_docstring_documents_ov_default(self):
+        doc = engine.resolve_model_path.__doc__ or ""
+        self.assertIn("ov", doc)
+        self.assertIn("small-int8-ov", doc)
+
 
 class _FakeGenaiPipe:
     """记录 generate 调用的假 WhisperPipeline(A1/A3 用,不碰 openvino_genai)。"""
@@ -537,7 +572,7 @@ def _write_wav(path: str, samples=((0, 16384, -16384)), rate=16000, width=2, cha
             w.writeframes(bytes(len(samples) * width * channels))
 
 
-class TestNpuPipelineKwargs(unittest.TestCase):
+class TestNpuPipelineKwargs(IsolatedHfCacheMixin, unittest.TestCase):
     """#27 A1: npu 构造参数单一定义点(stateful 管线 + word_timestamps)。"""
 
     def test_kwargs_contract(self):
@@ -552,7 +587,7 @@ class TestNpuPipelineKwargs(unittest.TestCase):
         self.assertIs(kwargs["word_timestamps"], True)
 
 
-class TestNpuConstruction(unittest.TestCase):
+class TestNpuConstruction(IsolatedHfCacheMixin, unittest.TestCase):
     """#19 A1 / #27 A1: npu 构造参数(device/NPU_PLATFORM/word_timestamps/CACHE_DIR/模型路径)。"""
 
     def test_npu_build_constructs_stateful_pipeline_kwargs(self):
@@ -598,7 +633,7 @@ class TestNpuConstruction(unittest.TestCase):
             self.assertNotIn("huggingface-cli", message)
 
 
-class TestNpuDispatch(unittest.TestCase):
+class TestNpuDispatch(IsolatedHfCacheMixin, unittest.TestCase):
     def test_environment_switches_registered_models_and_defaults_to_small(self):
         small = "small-int8-ov"
         turbo = "large-v3-turbo-int8-ov"
@@ -658,11 +693,49 @@ class TestNpuDispatch(unittest.TestCase):
         self.assertIn("small-int8-ov", str(ctx.exception))
         self.assertEqual(factory.calls, [])
 
+    def test_blank_env_model_matches_resolve_model_path_default(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(
+            os.environ, {"HF_HUB_CACHE": root, "VOICE_INPUT_ENGINE": "npu"},
+            clear=False,
+        ):
+            base = engine.ov_snapshots_base("small-int8-ov")
+            snapshot = os.path.join(base, "a" * 40)
+            os.makedirs(snapshot)
+            with open(os.path.join(snapshot, "openvino_encoder_model.xml"), "wb"):
+                pass
 
-class TestNpuAdapter(unittest.TestCase):
+            import transcribe_once
+            import transcribe_worker
+
+            for value in (None, "", " \t"):
+                with self.subTest(value=value):
+                    if value is None:
+                        os.environ.pop("VOICE_INPUT_MODEL", None)
+                    else:
+                        os.environ["VOICE_INPUT_MODEL"] = value
+                    factory = _FakePipeFactory()
+                    engine.build_model(engine="npu", pipeline_factory=factory)
+                    self.assertEqual(factory.calls[0]["model_dir"], snapshot)
+                    self.assertEqual(
+                        engine.resolve_model_path(layout="ov"), snapshot
+                    )
+                    self.assertEqual(
+                        transcribe_worker._model_label(engine), "small-int8-ov"
+                    )
+                    self.assertEqual(
+                        transcribe_once._labels(), ("npu", "small-int8-ov")
+                    )
+
+            os.environ["VOICE_INPUT_MODEL"] = " small-int8-ov "
+            with self.assertRaises(ValueError):
+                engine.build_model(engine="npu", pipeline_factory=_FakePipeFactory())
+
+
+class TestNpuAdapter(IsolatedHfCacheMixin, unittest.TestCase):
     """#19 A3 / #27 A2: adapter 兼容契约 / 提示词透传 / wav 16-bit 硬校验。"""
 
     def setUp(self):
+        super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
         self.wav = os.path.join(self.tmp.name, "t.wav")
         _write_wav(self.wav)
@@ -739,7 +812,7 @@ class TestNpuAdapter(unittest.TestCase):
         self.assertIn("重采样", buf.getvalue())
 
 
-class TestTranscribeOnceEnv(unittest.TestCase):
+class TestTranscribeOnceEnv(IsolatedHfCacheMixin, unittest.TestCase):
     """#19 A6: transcribe_once preamble 收敛后输出等价 + npu 缺路径可行动报错。
 
     #44 D10: the preamble moved from import time into `_preamble()` (called by
@@ -816,7 +889,7 @@ class TestTranscribeOnceEnv(unittest.TestCase):
         self.assertEqual(lib_path, "/opt/keep")
 
 
-class TestTranscribeOnceTerms(unittest.TestCase):
+class TestTranscribeOnceTerms(IsolatedHfCacheMixin, unittest.TestCase):
     """#27 A3: transcribe_once 词表接线与降级(cpu 引擎,假模型,干净子进程)。"""
 
     REPO = os.path.dirname(os.path.realpath(__file__))
@@ -933,7 +1006,7 @@ class TestTranscribeOnceTerms(unittest.TestCase):
         self.assertIn("[voice-input] transcribe failed: boom", p.stderr)
 
 
-class TestModelPrecheck(unittest.TestCase):
+class TestModelPrecheck(IsolatedHfCacheMixin, unittest.TestCase):
     """Run the unchanged shell wrappers' embedded model preflight in isolation."""
 
     REPO_DIR = Path(__file__).resolve().parent
@@ -1000,6 +1073,24 @@ class TestModelPrecheck(unittest.TestCase):
                     self.assertEqual(proc.stdout, "")
                     self.assertEqual(proc.stderr, "")
 
+    def test_npu_blank_env_model_defaults_to_small(self):
+        for wrapper in self.WRAPPERS:
+            with self.subTest(wrapper=wrapper), tempfile.TemporaryDirectory() as root:
+                snapshot = (
+                    Path(root) / "models--OpenVINO--whisper-small-int8-ov" /
+                    "snapshots" / ("a" * 40)
+                )
+                snapshot.mkdir(parents=True)
+                (snapshot / "openvino_encoder_model.xml").touch()
+                proc = self._run_precheck(wrapper, {
+                    "HF_HUB_CACHE": root,
+                    "VOICE_INPUT_ENGINE": "npu",
+                    "VOICE_INPUT_MODEL": " \t",
+                })
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertEqual(proc.stderr, "")
+
     def test_npu_missing_model_has_download_hint(self):
         for wrapper in self.WRAPPERS:
             with self.subTest(wrapper=wrapper), tempfile.TemporaryDirectory() as root:
@@ -1059,7 +1150,7 @@ class TestModelPrecheck(unittest.TestCase):
                 self.assertIn("./download-model.sh large-v3", output)
 
 
-class TestWrapperExport(unittest.TestCase):
+class TestWrapperExport(IsolatedHfCacheMixin, unittest.TestCase):
     """#19 A8: wrapper 的 export 计算与收敛后语义一致(cuda 逐字节/npu 正确/cpu 空)。
 
     测的是 wrapper 里那段 python 计算片段本身(与 voice-ptt.sh/voice-toggle.sh/

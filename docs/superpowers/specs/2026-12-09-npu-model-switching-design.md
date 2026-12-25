@@ -3,8 +3,8 @@ Revised: letaicode-codex/gpt-6.2-sol (selected) · letaicode-codex/gpt-6.2-sol (
 
 # #58 设计：NPU 模型配置切换与 CUDA 路径隔离
 
-Issue: https://github.com/zhuxixi/voice-input/issues/58  
-状态：设计草稿，待交叉复核和用户批准  
+Issue: https://github.com/zhuxixi/voice-input/issues/58
+状态：设计草稿，待交叉复核和用户批准
 调研：`~/.github-issue-driven/zhuxixi/voice-input/issue-58/research/round1-archive-blind-test.md`、`adjudication.md`、`report.md`、`disagreements.md`
 
 ## 1. 目标

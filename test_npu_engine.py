@@ -5,9 +5,10 @@ import unittest
 from unittest import mock
 
 import npu_engine
+from test_cache_isolation import IsolatedHfCacheMixin
 
 
-class TestModelRegistry(unittest.TestCase):
+class TestModelRegistry(IsolatedHfCacheMixin, unittest.TestCase):
     def test_aliases_resolve_to_distinct_repositories(self):
         self.assertEqual(npu_engine.DEFAULT_MODEL, "small-int8-ov")
         for alias, repo in (
@@ -98,7 +99,7 @@ class TestModelRegistry(unittest.TestCase):
                 )
 
 
-class TestSnapshotResolution(unittest.TestCase):
+class TestSnapshotResolution(IsolatedHfCacheMixin, unittest.TestCase):
     def _make_snapshot(self, base, revision, encoder=True):
         snapshot = Path(base) / revision
         snapshot.mkdir(parents=True)
@@ -148,6 +149,41 @@ class TestSnapshotResolution(unittest.TestCase):
                 npu_engine.resolve_model_path("small-int8-ov", base=str(snapshots))
             self.assertIn("not-a-40-hex-revision", str(ctx.exception))
             self.assertIn("openvino_encoder_model.xml", str(ctx.exception))
+
+    def test_is_valid_revision_rejects_all_zero_hash(self):
+        self.assertTrue(npu_engine._is_valid_revision("a" * 40))
+        self.assertTrue(npu_engine._is_valid_revision("0" * 39 + "1"))
+        self.assertFalse(npu_engine._is_valid_revision("0" * 40))
+        self.assertFalse(npu_engine._is_valid_revision("0" * 39))
+        self.assertFalse(npu_engine._is_valid_revision("g" * 40))
+
+    def test_all_zero_ref_fails_instead_of_selecting_or_falling_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            snapshots = Path(td) / "snapshots"
+            zero = "0" * 40
+            self._make_snapshot(snapshots, zero)
+            self._make_snapshot(snapshots, "a" * 40)
+            ref = snapshots.parent / "refs" / "main"
+            ref.parent.mkdir(parents=True)
+            ref.write_text(zero + "\n", encoding="ascii")
+            with self.assertRaises(RuntimeError) as ctx:
+                npu_engine.resolve_model_path("small-int8-ov", base=str(snapshots))
+            message = str(ctx.exception)
+            self.assertIn(zero, message)
+            self.assertIn("non-zero 40-hex", message)
+            self.assertIn("delete or fix", message)
+
+    def test_without_ref_sorted_scan_skips_all_zero_hash_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            snapshots = Path(td) / "snapshots"
+            self._make_snapshot(snapshots, "0" * 40)
+            with self.assertRaises(RuntimeError):
+                npu_engine.resolve_model_path("small-int8-ov", base=str(snapshots))
+            valid = self._make_snapshot(snapshots, "a" * 40)
+            self.assertEqual(
+                npu_engine.resolve_model_path("small-int8-ov", base=str(snapshots)),
+                str(valid),
+            )
 
     @unittest.skipUnless(hasattr(os, "symlink"), "requires symbolic links")
     def test_dangling_ref_fails_instead_of_scanning_older_snapshots(self):
@@ -316,7 +352,7 @@ class _RecordingPipelineFactory:
         return object()
 
 
-class TestPipelineConstruction(unittest.TestCase):
+class TestPipelineConstruction(IsolatedHfCacheMixin, unittest.TestCase):
     def test_each_alias_constructs_with_its_snapshot_and_stateful_kwargs(self):
         for alias in npu_engine.NPU_MODELS:
             with self.subTest(alias=alias), tempfile.TemporaryDirectory() as td:
@@ -348,7 +384,7 @@ class TestPipelineConstruction(unittest.TestCase):
         self.assertEqual(second["NPU_PLATFORM"], "NPU4000")
 
 
-class TestPipelineErrorPropagation(unittest.TestCase):
+class TestPipelineErrorPropagation(IsolatedHfCacheMixin, unittest.TestCase):
     def test_constructor_exception_propagates_unchanged_without_retry(self):
         error = RuntimeError("pipeline construction failed")
         factory = _RecordingPipelineFactory(error)

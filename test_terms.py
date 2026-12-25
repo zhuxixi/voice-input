@@ -445,8 +445,10 @@ class TestReviewHardening(unittest.TestCase):
         self.assertIn("terms: kept", err.getvalue())
 
     def test_worker_log_string(self):
-        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "transcribe_worker.py"), encoding="utf-8").read()
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "transcribe_worker.py")
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
         self.assertIn("corrections: {n_fixed} replaced", src)
 
     def test_probe_path_resolution(self):
